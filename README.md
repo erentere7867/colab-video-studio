@@ -1,0 +1,197 @@
+# Cloud Video Studio (Google Colab)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/erentere7867/colab-video-studio/blob/main/Cloud_Video_Studio.ipynb)
+
+A browser-controlled video enhancement studio that runs on a Colab GPU (L4 / A100):
+**AI frame interpolation (RIFE)**, **correct speed-up/slow-down with smooth motion**, **stabilisation (vidstab)**,
+**AI upscaling/denoise (Real-ESRGAN)**, published through a password-protected **Cloudflare Quick Tunnel**.
+
+### Repository layout
+| Path | What it is |
+|---|---|
+| `Cloud_Video_Studio.ipynb` | **The notebook: all you need.** Self-contained; it writes the files below onto the Colab runtime. |
+| `studio_engine.py` | Processing engine (probe, vidstab, RIFE, Real-ESRGAN, timing, audio, encode, validation) |
+| `studio_server.py` | FastAPI web server (auth, chunked uploads, jobs, Drive access) |
+| `static/` | Web interface (HTML/CSS/JS, no external dependencies) |
+| `tests/run_tests.py` | End-to-end pipeline tests on synthetic videos (`--colab` for the in-notebook self-test, `--bench` for GPU speed) |
+| `tests/test_server.py` | HTTP/security tests against a running server |
+| `build_notebook.py` | Regenerates the notebook from the source files (`python build_notebook.py`) |
+| `TEST_RESULTS.md` · `requirements.txt` | Test report · dependency list |
+
+Edit the `.py`/`static` files, then run `python build_notebook.py` to rebuild the notebook.
+
+---
+
+## 1. Quick start
+
+1. Open `Cloud_Video_Studio.ipynb` in Google Colab (File → Upload notebook).
+2. **Runtime → Change runtime type → GPU → L4** (or A100).
+3. Optionally edit **step 1** (settings form). Defaults are fine; the password is generated randomly.
+4. **Runtime → Run all.** Allow Google Drive access if asked (you can turn Drive off in step 1).
+5. Step 10 prints a link like `https://xxxx-xxxx.trycloudflare.com` plus the **username and password**. Open it on your phone or PC.
+6. Upload a video → pick speed / fps / resolution / stabilisation → **Start processing** → **Download**.
+7. When finished, run **step 12** (stops the tunnel; the link dies immediately).
+
+The first run takes about 2–4 minutes (model downloads plus a 1–3 minute self-test). Keep the Colab tab open while you use the studio, because Colab
+disconnects idle runtimes.
+
+---
+
+## 2. Using the app
+
+| Control | What it does |
+|---|---|
+| **Playback speed** | 0.25× … 8× or custom (0.1–16). Audio is tempo-matched (pitch kept) or tape-style, or removed. |
+| **Output frame rate** | Source, 24 … 240 or custom (e.g. 59.94). |
+| **Resolution** | Original, 720p, 1080p, 1440p, 4K (short side, so portrait videos work). Upscaling uses Real-ESRGAN (AI) or Lanczos. |
+| **Stabilisation** | Off / Light / Medium / Strong / **Auto** (measures the shake first and picks a level or skips it). |
+| **AI frame interpolation** | RIFE 4.25 (default) or 4.26. Off = frames are repeated (labelled in the log). |
+| **AI upscaling** | General v3 (natural, fast, with **AI denoise** slider), x4plus (strong, slow), x2plus, AnimeVideo v3. **AI detail** blends the AI result with a plain resize to avoid an over-processed look. |
+| **Denoise / Sharpen** | Conventional `hqdn3d` / `unsharp` (labelled *conventional*). |
+| **Test 5 s** | Processes only 5 seconds, so you can check settings quickly. |
+| **Advanced** | RIFE flow scale, scene-cut sensitivity, fast-forward motion blur and shutter, stabiliser border mode / max crop / tripod mode, codec (H.264/HEVC), quality, encoder (NVENC/CPU), audio mode, HDR→SDR, trim, file name, auto-save to Drive. |
+
+The **plan panel** shows exactly what will happen before you start: input → output duration, frame counts, how many frames are AI-generated,
+and warnings (for example "A100 has no NVENC", or "gyro metadata found").
+
+### Big files
+* **Direct upload:** split into adaptive 4–32 MB chunks (always under Cloudflare's 100 MB request limit). It is **resumable**: if the
+  connection drops, the chunk is retried and the upload continues from where it stopped.
+* **Google Drive:** copy the video to `MyDrive/VideoStudio/input`, click **Import from Google Drive**, pick it. Results can be saved to
+  `MyDrive/VideoStudio/output` (button, or automatically). This is the best route for multi-GB files.
+
+---
+
+## 3. How the timing works (speed + fps)
+
+For output frame *i* (shown at time *i / fps_out*), the matching source position is
+
+```
+p_i = i × speed × fps_src / fps_out        (in source-frame units, exact fractions)
+```
+
+* *p_i* is a whole number → the **real** source frame is used.
+* *p_i* falls between frames → **RIFE** synthesises the frame at timestep `frac(p_i)` between `floor(p_i)` and `floor(p_i)+1`.
+* Output frame count `M = round(N × fps_out / (fps_src × speed))`, so the duration is exactly `(N / fps_src) / speed`.
+
+| Source | Speed | Target | Output | What happens |
+|---|---|---|---|---|
+| 30 fps, 10 s (300 f) | 1× | 60 fps | 10 s, 600 f | 1 AI frame between each pair |
+| 30 fps, 10 s | 1× | 120 fps | 10 s, 1200 f | 3 AI frames per pair (t = .25/.5/.75) |
+| 30 fps, 10 s | **2×** | 60 fps | **5 s, 300 f** | every source frame used once, nothing to interpolate (**not** "interpolate then speed up") |
+| 30 fps, 10 s | 2× | 120 fps | 5 s, 600 f | 1 AI frame per pair |
+| 30 fps, 10 s | 4× | 120 fps | 2.5 s, 300 f | real frames only |
+| 30 fps, 10 s | 1.5× | 60 fps | 6.67 s, 400 f | positions 0, .75, 1.5, 2.25… → AI at fractional steps |
+| 30 fps, 10 s | 8× | 30 fps | 1.25 s, 38 f | ≥2 source frames per output frame → optional **motion blur** (blend of real frames, conventional) instead of skipping |
+
+Scene cuts are detected (SSIM + colour histogram) and the nearest real frame is used there instead of morphing across the cut.
+Audio uses `atempo` (pitch-preserving) and is aligned to the first video frame with sample accuracy. Sync is verified by measurement (§7).
+
+### Pipeline order (and why)
+1. Inspect (ffprobe: fps, VFR, rotation, HDR, audio, gyro streams)
+2. **Stabilise** first (vidstab two-pass; the transform runs inside the decoder, so nothing is re-encoded): motion analysis works best on
+   the original frames, and interpolating already-stabilised frames gives cleaner motion.
+3. Conventional denoise (optional), before interpolation, because noise disturbs optical flow.
+4. **Speed + frame-rate resampling** (RIFE / real frames / blend) in one pass.
+5. **AI upscale**: automatically placed *before* interpolation when that means fewer Real-ESRGAN runs (e.g. 30→120 fps), otherwise after.
+6. Encode (NVENC on L4; x264/x265 on A100, which has no NVENC) → audio → mux → **ffprobe validation** (frame count, fps, size, duration, A/V length).
+
+Everything streams through pipes (decode → GPU → encode) with bounded queues: no frame folders, no full-video RAM/VRAM loading, and 4K works with a few frames in memory.
+10-bit/HDR sources go through a 16-bit pipeline and come out as 10-bit HEVC with the original HDR tags (or tone-mapped to SDR on request).
+
+---
+
+## 4. Research notes and design decisions
+
+* **Interpolation: RIFE via PyTorch/CUDA, model 4.25.** Practical-RIFE's author recommends 4.25 as the default; 4.26 is offered too.
+  The network code is the MIT-licensed Practical-RIFE IFNet as packaged in *vs-rife*, and it supports **arbitrary timesteps**, which the
+  speed-aware timing needs. `rife-ncnn-vulkan` was not used: it needs a working Vulkan driver inside the container, which Colab does not
+  guarantee, and PyTorch runs natively on CUDA in FP16. Official RIFE weights sit on a quota-limited Google Drive, so they are fetched from the
+  vs-rife GitHub release with SHA-256 checks, with a Hugging Face mirror as fallback.
+* **Upscaling: Real-ESRGAN through `spandrel`** rather than the `realesrgan` pip package, whose `basicsr` dependency breaks with current
+  torchvision. Weights come from the official Real-ESRGAN releases. The AI denoise slider uses the official General-v3 / wdn network blend.
+* **Stabilisation: libvidstab** (two-pass, smoothing, zoom to hide borders, max-crop limit, tripod mode) is **image-based, not AI**, and
+  the UI labels it so. **Gyroflow** gives better results for cameras that record gyro data (GoPro, Sony, DJI, Insta360) and has a CLI, but it
+  needs camera-specific lens profiles and sync. It is a desktop/GPU app that could not be tested here, so it is **not bundled**. The studio
+  detects gyro streams and tells you. Recommended workflow for such footage: stabilise in Gyroflow → upload → interpolate with
+  stabilisation *Off*. OpenCV's videostab module is not in standard OpenCV builds. Neural stabilisers (DIFRINT, DUT etc.) are research code
+  without maintained releases.
+* **Deblurring is not offered.** No open model handles real handheld video blur reliably enough without artifacts. That is better than
+  shipping a fake "deblur" toggle.
+* **Web UI: FastAPI + custom page instead of Gradio.** Cloudflare Quick Tunnels do **not support Server-Sent Events**, which Gradio 4/5
+  uses for every event's progress/result, and Cloudflare caps request bodies at 100 MB. The custom app polls and uploads in chunks, so both
+  problems disappear.
+* **Quick Tunnel limits:** 200 concurrent requests, no uptime guarantee, a new random hostname each time. Cloudflare's optional
+  `--allowed-mail` e-mail PIN lock is exposed in step 1.
+
+## 5. Security
+
+* Random 16-character password (or your own, ≥10 chars), stored in `/content/studio/credentials.json` with 0600 permissions, never in the code.
+* Login is rate-limited per IP and globally. The session cookie is `HttpOnly` + `SameSite=Strict` + `Secure` behind HTTPS. Every
+  state-changing request needs a custom header (CSRF protection), and a strict Content-Security-Policy is set (no external scripts).
+* The server listens on `127.0.0.1` only; the tunnel is the only way in. Stopping step 10/12 ends access.
+* Uploads get random file names, an extension whitelist, size/duration/resolution limits, a disk-space check and ffprobe validation.
+* Drive: only files **directly inside** `MyDrive/<folder>/input` can be listed/imported (no subfolders, symlinks or `..`), and only
+  `…/output` can be written. Drive credentials never pass through the app.
+* **Anyone with the link can see the login page.** Don't share it publicly. Add the Cloudflare e-mail lock for a second factor.
+* This is a personal tool, not a production service.
+
+## 6. Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| "No GPU found" in step 2 | Runtime → Change runtime type → GPU (L4/A100), then Run all again. |
+| Step 4 model download fails | Re-run the cell (GitHub hiccup). It falls back to Hugging Face for RIFE. The features of missing models are disabled. |
+| Step 10: tunnel did not start | Re-run step 10 (it already retries with HTTP/2). Check step 11 → `cloudflared.log`. Cloudflare sometimes rate-limits Quick Tunnels. |
+| Link opens but shows a Cloudflare error (1033/530) | The tunnel restarted or the runtime disconnected. Re-run step 10 and use the **new** link. |
+| "Session expired" / login loop | Re-run of step 10 restarts the server and old sessions end; just sign in again. Make sure cookies are enabled. |
+| Upload very slow | Your upload bandwidth is the limit. Put the file in Drive (`input` folder) and use **Import from Google Drive**. |
+| Output preview doesn't play | HEVC/10-bit/4K results are previewed through a small H.264 proxy. If the proxy failed, just download the file. |
+| "Not enough GPU memory" | Lower resolution, set RIFE flow scale 0.5 (Advanced), or use General v3 instead of x4plus. Batch size and tiles already adapt automatically. |
+| Encoding slow on A100 | A100 has no hardware encoder. Choose quality "Balanced", or use an L4 for 4K/high-fps output. |
+| Wobbly edges / warping in fast motion | Normal RIFE limits at very high multipliers. Use a lower target fps or enable scene-cut "High sensitivity". |
+| Stabilisation crops too much | Advanced → Max crop lower (e.g. 6%), or "Adaptive zoom", or Light. |
+| Self-test failure | Read the failing check's detail line. Run step 11 and look at the logs. The `TEST_RESULTS.md` tolerances explain each check. |
+| Anything else | Step 11 (diagnostics) prints process state, health checks, disk usage and log tails. |
+
+## 7. Testing
+
+The notebook includes the same test suite I used (`tests/run_tests.py`). Step 9 runs it on **your** GPU, and an optional benchmark measures
+1080p→60/120 fps and 1080p→4K speed. Synthetic videos are generated with FFmpeg:
+
+* **A/V sync:** a white flash frame and a 30 ms beep at every source second. After processing, flash times (video brightness) and beep times
+  (audio envelope) are measured and must match the source's own offset within one output frame plus a few ms.
+* **Timing:** frame count, fps, duration, resolution compared against the formula above.
+* **Stabilisation:** a textured scene with simulated handheld shake. Residual jitter is measured with phase correlation, and edges are
+  checked for black borders.
+* **Scene cut, 10-bit HDR, rotated phone video, VFR, trim, no audio, muted audio, tape audio, upscaling (General/x4plus/Lanczos), 4.26.**
+
+See **`TEST_RESULTS.md`** for what was run and what is **not verified** (any GPU/CUDA/NVENC behaviour and the live Cloudflare tunnel:
+the build environment had no GPU and no access to trycloudflare.com).
+
+## 8. Limitations
+
+* Hardware not verified by me: L4/A100 speed, FP16 CUDA behaviour and NVENC were **not** tested (CPU only). Step 9 checks them on your runtime.
+* Stabilisation is conventional (vidstab), not AI. Gyroflow is not integrated (see §4).
+* No deblur model. Real-ESRGAN can over-smooth fine textures; lower **AI detail** / **AI denoise** if faces or foliage look painted.
+* RIFE artifacts are possible with very fast motion, thin repeating structures, or extreme multipliers (>8 AI frames per real frame).
+* Source frames that are duplicates (e.g. 24 fps content in a 30 fps file) are interpolated as-is, so stutter there is preserved.
+* HDR10 static mastering metadata is not copied (HLG and the colour tags are). HDR→SDR uses a simple Hable tone-map.
+* Quick Tunnel: temporary URL, no uptime guarantee, 200 concurrent requests, one GPU job at a time (others queue).
+* Colab: sessions end after inactivity or time limits, and files on the runtime disk vanish. Save important results to Drive.
+
+## 9. Sources
+
+* Practical-RIFE: https://github.com/hzwer/Practical-RIFE · RIFE paper/code: https://github.com/hzwer/ECCV2022-RIFE
+* vs-rife (IFNet packaging + weight release): https://github.com/HolyWu/vs-rife · https://pypi.org/project/vsrife/
+* RIFE weight mirror (fallback): https://huggingface.co/anon0077/RIFE-Models
+* Real-ESRGAN: https://github.com/xinntao/Real-ESRGAN (weights: releases v0.1.0, v0.2.1, v0.2.5.0)
+* spandrel: https://github.com/chaiNNer-org/spandrel
+* FFmpeg filters (vidstab, atempo, hqdn3d, unsharp, zscale/tonemap): https://ffmpeg.org/ffmpeg-filters.html · vid.stab: https://github.com/georgmartius/vid.stab
+* FFmpeg static builds (fallback): https://github.com/BtbN/FFmpeg-Builds
+* Gyroflow: https://github.com/gyroflow/gyroflow · CLI docs: https://docs.gyroflow.xyz/app/advanced-usage/command-line-cli
+* Cloudflare Quick Tunnels (limits: SSE unsupported, 200 in-flight requests, `--allowed-mail`): https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
+* Cloudflare request body limit (100 MB Free/Pro): https://developers.cloudflare.com/workers/platform/limits/
+* cloudflared releases: https://github.com/cloudflare/cloudflared/releases
+* Gradio queue uses SSE: https://www.gradio.app/guides/setting-up-a-demo-for-maximum-performance
+* FastAPI / Uvicorn: https://fastapi.tiangolo.com · https://www.uvicorn.org

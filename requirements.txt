@@ -1,0 +1,10 @@
+# Installed automatically by the notebook (only if missing). PyTorch/CUDA/NumPy come from the Colab image.
+spandrel>=0.4,<0.5        # loads Real-ESRGAN weights (replaces the unmaintained basicsr/realesrgan packages)
+fastapi>=0.110
+uvicorn>=0.29
+opencv-python-headless    # shake analysis (preinstalled on Colab as opencv-python)
+requests
+# Also required (provided by Colab or downloaded by the notebook):
+#   torch (CUDA build), numpy
+#   ffmpeg/ffprobe with libvidstab + libx264 + libx265 (+ NVENC on L4)   -> system build or BtbN static build
+#   cloudflared (latest release; --allowed-mail needs >= 2026.9.2)

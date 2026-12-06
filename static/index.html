@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#0d0f13">
+<title>Cloud Video Studio</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<!-- ===================== LOGIN ===================== -->
+<div id="login" class="login hidden">
+  <form id="loginForm" class="login-card" autocomplete="on">
+    <div class="brand big"><span class="logo"></span><div><b>Cloud Video Studio</b><small>AI interpolation · stabilisation · upscaling</small></div></div>
+    <label>Username<input id="lu" name="username" autocomplete="username" required></label>
+    <label>Password<input id="lp" name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary wide" type="submit">Sign in</button>
+    <p id="loginErr" class="error-text"></p>
+    <p class="fine">The username and password are printed in the Colab notebook output.</p>
+  </form>
+</div>
+
+<!-- ===================== APP ===================== -->
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand"><span class="logo"></span><b>Cloud Video Studio</b></div>
+    <div class="chips" id="chips">
+      <span class="chip" id="chipGpu" title="GPU"><i class="dot"></i><span>GPU…</span></span>
+      <span class="chip meter" id="chipVram" title="GPU memory"><span class="lbl">VRAM</span><span class="bar"><span></span></span><span class="val">–</span></span>
+      <span class="chip" id="chipEnc" title="Video encoder">–</span>
+      <span class="chip" id="chipDisk" title="Free disk space">–</span>
+      <span class="chip" id="chipState"><i class="dot idle"></i><span>Idle</span></span>
+    </div>
+    <button class="btn ghost small" id="logoutBtn" title="Sign out">Sign out</button>
+  </header>
+
+  <div class="mobile-tabs" id="mobileTabs">
+    <button data-tab="source" class="active">Source</button>
+    <button data-tab="settings">Settings</button>
+    <button data-tab="preview">Preview</button>
+    <button data-tab="output">Output</button>
+  </div>
+
+  <main class="layout">
+    <!-- ============ LEFT: source + settings ============ -->
+    <aside class="side" id="side">
+      <section class="card" data-pane="source">
+        <div class="card-h"><h2>Source</h2><span class="hint" id="limitHint"></span></div>
+        <label class="drop" id="drop">
+          <input type="file" id="fileInput" accept="video/*,.mkv,.mts,.m2ts,.mov,.insv,.mxf">
+          <div class="drop-inner">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+            <div><b>Drop a video here</b><span>or tap to choose · large files upload in resumable chunks</span></div>
+          </div>
+          <div class="upload-progress hidden" id="upProg">
+            <div class="row"><span id="upName"></span><span id="upPct"></span></div>
+            <div class="progress thin"><span id="upBar"></span></div>
+            <div class="row fine"><span id="upSpeed"></span><button type="button" class="link" id="upCancel">Cancel</button></div>
+          </div>
+        </label>
+        <button class="btn ghost wide hidden" id="driveBtn">
+          <svg viewBox="0 0 24 24" class="ico sm"><path d="M7 4h10l5 9-5 8H7l-5-8z"/></svg>Import from Google Drive
+        </button>
+        <div class="drive-list hidden" id="driveList"></div>
+        <div class="media-list" id="mediaList"></div>
+      </section>
+
+      <section class="card" data-pane="settings">
+        <div class="card-h"><h2>Playback speed</h2><span class="value" id="speedVal">1×</span></div>
+        <div class="chipset" id="speedSet" data-key="speed">
+          <button data-v="0.25">0.25×</button><button data-v="0.5">0.5×</button><button data-v="1" class="on">1×</button>
+          <button data-v="1.5">1.5×</button><button data-v="2">2×</button><button data-v="3">3×</button>
+          <button data-v="4">4×</button><button data-v="5">5×</button><button data-v="8">8×</button>
+          <input type="number" class="custom" id="speedCustom" min="0.1" max="16" step="0.05" placeholder="Custom" aria-label="Custom speed">
+        </div>
+
+        <div class="card-h mt"><h2>Output frame rate</h2><span class="value" id="fpsVal">60 fps</span></div>
+        <div class="chipset" id="fpsSet" data-key="fps">
+          <button data-v="source">Source</button><button data-v="24">24</button><button data-v="30">30</button>
+          <button data-v="48">48</button><button data-v="60" class="on">60</button><button data-v="90">90</button>
+          <button data-v="120">120</button><button data-v="144">144</button><button data-v="240">240</button>
+          <input type="number" class="custom" id="fpsCustom" min="1" max="480" step="0.001" placeholder="Custom" aria-label="Custom frame rate">
+        </div>
+
+        <div class="card-h mt"><h2>Resolution</h2></div>
+        <div class="segmented" id="resSet" data-key="resolution">
+          <button data-v="original" class="on">Original</button><button data-v="720">720p</button>
+          <button data-v="1080">1080p</button><button data-v="1440">1440p</button><button data-v="2160">4K</button>
+        </div>
+
+        <div class="card-h mt"><h2>Stabilisation</h2><span class="tag conv" title="Image-based motion analysis (libvidstab), not a neural network">vidstab</span></div>
+        <div class="segmented" id="stabSet" data-key="stabilization">
+          <button data-v="off" class="on">Off</button><button data-v="light">Light</button>
+          <button data-v="medium">Medium</button><button data-v="strong">Strong</button><button data-v="auto">Auto</button>
+        </div>
+
+        <div class="card-h mt"><h2>Enhancement</h2></div>
+        <div class="toggle-row">
+          <label class="switch"><input type="checkbox" id="optInterp" checked><span></span></label>
+          <div class="grow"><b>AI frame interpolation</b> <span class="tag ai">AI</span><small>RIFE creates real in-between frames for smooth motion</small></div>
+          <select id="optRifeModel" class="mini"></select>
+        </div>
+        <div class="toggle-row">
+          <label class="switch"><input type="checkbox" id="optUpAI" checked><span></span></label>
+          <div class="grow"><b>AI upscaling</b> <span class="tag ai">AI</span><small>Real-ESRGAN when the resolution is increased (otherwise Lanczos)</small></div>
+        </div>
+        <div class="sub" id="upSub">
+          <label class="field">Model<select id="optUpModel"></select></label>
+          <label class="field">AI detail <output id="detailOut">0.80</output><input type="range" id="optDetail" min="0" max="1" step="0.05" value="0.8"></label>
+          <label class="field" id="dnField">AI denoise <output id="aidnOut">0.50</output><input type="range" id="optAiDn" min="0" max="1" step="0.05" value="0.5"></label>
+        </div>
+        <div class="toggle-row">
+          <div class="grow"><b>Denoise</b> <span class="tag conv">conventional</span><small>hqdn3d before interpolation</small></div>
+          <select id="optDenoise" class="mini"><option value="off">Off</option><option value="light">Light</option><option value="medium">Medium</option><option value="strong">Strong</option></select>
+        </div>
+        <div class="toggle-row">
+          <div class="grow"><b>Sharpen</b> <span class="tag conv">conventional</span><small>Unsharp mask on the final frames</small></div>
+          <output id="sharpOut" class="mini-out">0</output>
+        </div>
+        <input type="range" id="optSharpen" min="0" max="1.5" step="0.1" value="0" aria-label="Sharpen amount">
+        <p class="fine">Deblurring: no open model is reliable enough on real video yet, so it is not offered (see README).</p>
+
+        <details class="advanced" id="advanced">
+          <summary>Advanced settings</summary>
+          <div class="grid2">
+            <label class="field">RIFE flow scale<select id="optRifeScale"><option value="auto">Auto</option><option value="1.0">1.0 (≤1440p)</option><option value="0.5">0.5 (4K)</option><option value="0.25">0.25 (8K)</option></select></label>
+            <label class="field">Scene-cut detection<select id="optScene"><option value="normal">Normal</option><option value="low">Low sensitivity</option><option value="high">High sensitivity</option><option value="off">Off</option></select></label>
+            <label class="field">Fast-forward motion blur<select id="optBlur"><option value="on">On (blend frames)</option><option value="off">Off (skip frames)</option></select></label>
+            <label class="field">Blur shutter <output id="shutterOut">0.50</output><input type="range" id="optShutter" min="0.1" max="1" step="0.05" value="0.5"></label>
+            <label class="field">Stabiliser borders<select id="optBorder"><option value="zoom">Zoom (no borders)</option><option value="adaptive">Adaptive zoom</option><option value="keep">Fill from previous frame</option></select></label>
+            <label class="field">Max crop <output id="cropOut">12%</output><input type="range" id="optCrop" min="2" max="30" step="1" value="12"></label>
+            <label class="field">Tripod mode<select id="optTripod"><option value="0">Off</option><option value="1">Lock the camera</option></select></label>
+            <label class="field">Codec<select id="optCodec"><option value="h264">H.264 (most compatible)</option><option value="hevc">H.265 / HEVC (smaller)</option></select></label>
+            <label class="field">Quality<select id="optQuality"><option value="max">Maximum</option><option value="high" selected>High</option><option value="balanced">Balanced</option><option value="small">Small file</option></select></label>
+            <label class="field">Encoder<select id="optEncoder"><option value="auto">Auto</option><option value="gpu">GPU (NVENC)</option><option value="cpu">CPU (x264/x265)</option></select></label>
+            <label class="field">Audio<select id="optAudio"><option value="keep">Keep pitch (atempo)</option><option value="tape">Tape-style pitch shift</option><option value="mute">Remove audio</option></select></label>
+            <label class="field">HDR sources<select id="optHdr"><option value="keep">Keep HDR (10-bit HEVC)</option><option value="sdr">Convert to SDR</option></select></label>
+            <label class="field">Trim start (s)<input type="number" id="optTrimS" min="0" step="0.1" value="0"></label>
+            <label class="field">Trim end (s, 0 = end)<input type="number" id="optTrimE" min="0" step="0.1" value="0"></label>
+            <label class="field span2">Output file name<input type="text" id="optName" maxlength="80" placeholder="automatic"></label>
+            <label class="field span2 hidden" id="driveSaveField"><span class="inline"><input type="checkbox" id="optDriveSave"> Save result to Google Drive automatically</span></label>
+          </div>
+          <button class="btn ghost small" id="resetBtn" type="button">Reset to defaults</button>
+        </details>
+      </section>
+    </aside>
+
+    <!-- ============ CENTER: viewers + plan ============ -->
+    <section class="center" data-pane="preview">
+      <div class="viewers">
+        <div class="viewer card">
+          <div class="viewer-h"><span class="label">Original</span><span class="meta-line" id="origLine">No video selected</span></div>
+          <div class="screen" id="origScreen"><div class="empty">Upload or select a video</div></div>
+          <dl class="meta-grid" id="origMeta"></dl>
+        </div>
+        <div class="viewer card">
+          <div class="viewer-h"><span class="label accent">Result</span><span class="meta-line" id="outLine">–</span></div>
+          <div class="screen" id="outScreen"><div class="empty">The processed video appears here</div></div>
+          <dl class="meta-grid" id="outMeta"></dl>
+        </div>
+      </div>
+
+      <div class="card plan" id="planCard">
+        <div class="plan-stats" id="planStats">
+          <div><span>Duration</span><b id="pDur">–</b></div>
+          <div><span>Frames</span><b id="pFrames">–</b></div>
+          <div><span>Frame rate</span><b id="pFps">–</b></div>
+          <div><span>AI frames</span><b id="pAi">–</b></div>
+          <div><span>Size</span><b id="pRes">–</b></div>
+        </div>
+        <p class="plan-text" id="planText">Select a video to see the processing plan.</p>
+        <ul class="warnings" id="planWarn"></ul>
+        <div class="actions">
+          <button class="btn ghost" id="previewBtn" disabled title="Process only 5 seconds from the trim start">Test 5 s</button>
+          <button class="btn primary" id="startBtn" disabled>
+            <svg viewBox="0 0 24 24" class="ico sm"><path d="M7 5v14l12-7z"/></svg>Start processing</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ BOTTOM: progress, logs, result, history ============ -->
+    <section class="bottom card" data-pane="output">
+      <div class="progress-head">
+        <div class="stage"><i class="dot idle" id="stageDot"></i><b id="stageText">Ready</b><span id="stageSub" class="muted"></span></div>
+        <div class="pstats" id="pStats"></div>
+        <button class="btn danger small hidden" id="cancelBtn">Cancel</button>
+      </div>
+      <div class="progress"><span id="progBar"></span></div>
+      <div class="tabs" id="tabs">
+        <button data-t="log" class="on">Log</button>
+        <button data-t="result">Result</button>
+        <button data-t="history">History</button>
+      </div>
+      <div class="tab-body">
+        <pre class="log" id="log" data-t="log"></pre>
+        <div class="result hidden" id="result" data-t="result"><p class="muted">No finished job yet.</p></div>
+        <div class="history hidden" id="history" data-t="history"></div>
+      </div>
+      <div class="error-box hidden" id="errorBox"></div>
+    </section>
+  </main>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

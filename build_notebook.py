@@ -1,0 +1,586 @@
+"""Builds Cloud_Video_Studio.ipynb from the tested source files."""
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def src(path):
+    with open(os.path.join(HERE, path)) as f:
+        return f.read()
+
+
+cells = []
+
+
+def md(text):
+    cells.append({"cell_type": "markdown", "metadata": {}, "source": text.strip("\n").splitlines(True)})
+
+
+def code(text, hidden=False):
+    meta = {"cellView": "form"} if text.lstrip().startswith("#@title") else {}
+    cells.append({"cell_type": "code", "metadata": meta, "execution_count": None, "outputs": [],
+                  "source": text.strip("\n").splitlines(True)})
+
+
+# ======================================================================= 0. intro
+md(r"""
+# 🎬 Cloud Video Studio
+**AI frame interpolation · stabilisation · AI upscaling on a Colab GPU, controlled from your browser.**
+
+Upload a video from your phone or PC, choose speed / frame rate / resolution / stabilisation, and download the result.
+The web app runs on this Colab runtime and is published through a temporary **Cloudflare Quick Tunnel** with password login.
+
+| Feature | Method | AI? |
+|---|---|---|
+| Frame interpolation (30→60/120/240 fps, slow-motion) | **RIFE 4.25 / 4.26** (PyTorch, CUDA, FP16), arbitrary timestep | ✅ AI |
+| Speed change with smooth motion | Exact speed-aware resampling: output frame *i* = source time *i·speed/fps* | ✅ AI (RIFE) |
+| Fast-forward motion blur (≥2 source frames per output frame) | Blends real frames (simulated shutter) | ❌ conventional, labelled |
+| Upscaling 720p / 1080p / 1440p / 4K | **Real-ESRGAN** General v3 / x4plus / x2plus / AnimeVideo v3 (via `spandrel`) | ✅ AI |
+| AI denoise | Real-ESRGAN General v3 denoise-strength blend | ✅ AI |
+| Stabilisation off/light/medium/strong/auto | **libvidstab** (2-pass, zoom to hide borders) | ❌ conventional, labelled |
+| Denoise / sharpen | ffmpeg `hqdn3d` / `unsharp` | ❌ conventional, labelled |
+| Audio | ffmpeg `atempo` (keeps pitch) or tape-style, sample-accurate alignment | – |
+| Encoding | NVENC (L4) or x264/x265 (A100 has **no** NVENC) | – |
+
+### How to use
+1. **Runtime → Change runtime type → GPU (L4 or A100)**.
+2. **Runtime → Run all** (or run the cells one by one). Google Drive asks for permission if you enabled it.
+3. Open the **https://…trycloudflare.com** link printed by step 10 and sign in with the printed username/password.
+4. Keep this Colab tab open while you work. When you are done, run **step 12** to stop everything.
+
+⚠️ **Security:** the link is public: anyone who has it can reach the *login page*. The app is password-protected (random password, rate-limited login),
+binds only to `127.0.0.1`, and only exposes the two Drive folders you configure. You can add Cloudflare's e-mail PIN lock in step 1 for a second layer.
+Quick Tunnel URLs are **temporary**: a new one is created every time step 10 runs and it dies with the runtime.
+
+📦 **Large files:** uploads go in resumable chunks (each under Cloudflare's ~100 MB request limit), so multi-GB uploads work but depend on your
+upload speed. For very big files, put them in **Google Drive → MyDrive/VideoStudio/input** and import them from the app.
+""")
+
+# ======================================================================= 1. settings
+code(r'''
+#@title 1 · Settings { display-mode: "form" }
+#@markdown **Login.** Leave the password empty to generate a strong random one (recommended). It is shown in step 10.
+USERNAME = "studio"  #@param {type:"string"}
+PASSWORD = ""  #@param {type:"string"}
+#@markdown **Google Drive** (for big videos and to keep results). Only `MyDrive/<folder>/input` and `/output` are visible to the app.
+USE_GOOGLE_DRIVE = True  #@param {type:"boolean"}
+DRIVE_FOLDER = "VideoStudio"  #@param {type:"string"}
+#@markdown **Optional second lock:** only these e-mail addresses can open the link (Cloudflare e-mails them a one-time PIN). Comma-separated; empty = off.
+CLOUDFLARE_ALLOWED_EMAILS = ""  #@param {type:"string"}
+#@markdown **Limits**
+MAX_UPLOAD_GB = 20  #@param {type:"number"}
+MAX_VIDEO_MINUTES = 60  #@param {type:"number"}
+RUN_SELF_TEST = True  #@param {type:"boolean"}
+
+import os, re, json, secrets, stat
+
+ROOT = os.environ.get("STUDIO_ROOT", "/content/studio")
+APP, MODELS, BIN = f"{ROOT}/app", f"{ROOT}/models", f"{ROOT}/bin"
+for d in (ROOT, APP, f"{APP}/static", f"{APP}/tests", f"{MODELS}/rife", f"{MODELS}/esrgan", BIN):
+    os.makedirs(d, exist_ok=True)
+
+if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", USERNAME):
+    raise ValueError("USERNAME: 3-32 characters, letters/digits/_ . - only")
+if PASSWORD and len(PASSWORD) < 10:
+    raise ValueError("PASSWORD must be at least 10 characters (or leave it empty for a random one)")
+if not re.fullmatch(r"[A-Za-z0-9 _.-]{1,60}", DRIVE_FOLDER) or DRIVE_FOLDER.strip(". ") != DRIVE_FOLDER.strip():
+    raise ValueError("DRIVE_FOLDER: a simple folder name like VideoStudio")
+EMAILS = [e.strip() for e in CLOUDFLARE_ALLOWED_EMAILS.split(",") if e.strip()]
+for e in EMAILS:
+    if not re.fullmatch(r"(\*|[^@\s]+)@[^@\s]+\.[^@\s]+", e):
+        raise ValueError(f"Not an e-mail address: {e}")
+
+# Keep a generated password stable across re-runs of this cell (stored with 0600 permissions).
+CRED_FILE = f"{ROOT}/credentials.json"
+_old = {}
+if os.path.isfile(CRED_FILE):
+    try: _old = json.load(open(CRED_FILE))
+    except Exception: _old = {}
+STUDIO_PASSWORD = PASSWORD or (_old.get("password") if _old.get("generated") else None) or secrets.token_urlsafe(12)
+with open(os.open(CRED_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump({"username": USERNAME, "password": STUDIO_PASSWORD, "generated": not PASSWORD}, f)
+
+os.environ.update({
+    "STUDIO_ROOT": ROOT, "STUDIO_MODELS": MODELS,
+    "STUDIO_MAX_UPLOAD_GB": str(MAX_UPLOAD_GB), "STUDIO_MAX_DURATION_MIN": str(MAX_VIDEO_MINUTES),
+})
+print("✅ Settings saved. Working folder:", ROOT)
+print("   Login user:", USERNAME, "| password:", "your own" if PASSWORD else "random (shown in step 10)")
+print("   Cloudflare e-mail lock:", ", ".join(EMAILS) if EMAILS else "off")
+''')
+
+# ======================================================================= 2. GPU
+md(r"""## 2 · GPU detection
+Shows GPU, VRAM, CUDA and PyTorch and picks processing settings from the available VRAM (batch size, tiling).
+""")
+code(r'''
+#@title 2 · Detect GPU
+import subprocess, torch
+
+def _vram_profile(gb, cuda):
+    if not cuda: return "cpu (very slow, testing only)", 1, "256 px tiles"
+    if gb >= 38: return "high (A100/H100)", 8, "no tiling"
+    if gb >= 20: return "medium (L4/A10)", 4, "no tiling"
+    if gb >= 11: return "low (T4/V100)", 2, "768 px tiles"
+    return "minimal", 1, "384 px tiles"
+
+try:
+    smi = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+                         capture_output=True, text=True).stdout.strip()
+except FileNotFoundError:
+    smi = ""
+print("nvidia-smi :", smi or "not available (no NVIDIA GPU attached)")
+print("PyTorch    :", torch.__version__, "| CUDA (torch):", torch.version.cuda)
+if torch.cuda.is_available():
+    p = torch.cuda.get_device_properties(0)
+    gb = p.total_memory / 1024**3
+    name, batch, tiles = _vram_profile(gb, True)
+    print(f"GPU        : {p.name} | {gb:.1f} GB VRAM | compute {p.major}.{p.minor} | "
+          f"FP16 ✓ | BF16 {'✓' if torch.cuda.is_bf16_supported() else '✗'}")
+    print(f"Profile    : {name}: RIFE batch {batch}, Real-ESRGAN {tiles}, FP16 inference")
+    if any(x in p.name for x in ("A100", "H100", "H200", "A30")):
+        print("Note       : this GPU has no NVENC video encoder, so final encoding uses x264/x265 on the CPU "
+              "(slower for 4K/120 fps). L4 has NVENC.")
+else:
+    print("⚠️  No GPU found! Runtime → Change runtime type → L4 or A100 GPU, then run all cells again.")
+    print("   (The studio still works on CPU, but AI processing will be extremely slow.)")
+''')
+
+# ======================================================================= 3. deps
+md(r"""## 3 · Dependencies
+Installs only what is missing: `spandrel` (loads Real-ESRGAN weights without the outdated `basicsr` package), `fastapi`/`uvicorn`
+(web server), OpenCV, and the `cloudflared` binary. PyTorch, CUDA and NumPy from the Colab image are used as they are, so nothing gets reinstalled.
+""")
+code(r'''
+#@title 3 · Install missing dependencies
+import importlib.util, subprocess, sys, os, urllib.request
+
+REQ = {"spandrel": "spandrel>=0.4,<0.5", "fastapi": "fastapi>=0.110", "uvicorn": "uvicorn>=0.29",
+       "cv2": "opencv-python-headless", "requests": "requests"}
+missing = [spec for mod, spec in REQ.items() if importlib.util.find_spec(mod) is None]
+if missing:
+    print("Installing:", ", ".join(missing))
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-2000:], r.stderr[-2000:]); raise RuntimeError("pip install failed (see above)")
+else:
+    print("All Python packages already present: nothing to install.")
+import spandrel, fastapi, uvicorn, cv2, numpy, torch
+print(f"spandrel {spandrel.__version__} | fastapi {fastapi.__version__} | uvicorn {uvicorn.__version__} | "
+      f"opencv {cv2.__version__} | numpy {numpy.__version__} | torch {torch.__version__}")
+
+CLOUDFLARED = f"{BIN}/cloudflared"
+if not os.path.isfile(CLOUDFLARED):
+    print("Downloading cloudflared (official GitHub release)…")
+    urllib.request.urlretrieve(
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", CLOUDFLARED)
+    os.chmod(CLOUDFLARED, 0o755)
+print(subprocess.run([CLOUDFLARED, "--version"], capture_output=True, text=True).stdout.strip())
+''')
+
+# ======================================================================= 4. models
+md(r"""## 4 · AI models
+Downloads and **verifies (SHA-256)** the model weights:
+* **RIFE 4.25** (recommended by the RIFE author) and **4.26**: Practical-RIFE weights, from the vs-rife GitHub release (mirror of the official
+  Google-Drive files, which often hit download quotas). A Hugging Face mirror is the fallback.
+* **Real-ESRGAN** General v3 (+ its weak-denoise twin for the denoise slider), x4plus, x2plus, AnimeVideo v3: official GitHub releases.
+""")
+code(r'''
+#@title 4 · Download + verify models (~190 MB, skipped if already present)
+import hashlib, os, urllib.request, zipfile, shutil, tempfile
+
+GH_RIFE = "https://github.com/HolyWu/vs-rife/releases/download/model/"
+GH_SR = "https://github.com/xinntao/Real-ESRGAN/releases/download/"
+MODEL_FILES = [
+    ("rife/flownet_v4.25.pkl", [GH_RIFE + "flownet_v4.25.pkl"],
+     "6615790efd627772917205db291f51cd392528a157ecbb2ecaeec3bff8eb6de2",
+     "https://huggingface.co/anon0077/RIFE-Models/resolve/main/RIFE_v4.25.zip"),
+    ("rife/flownet_v4.26.pkl", [GH_RIFE + "flownet_v4.26.pkl"],
+     "45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f",
+     "https://huggingface.co/anon0077/RIFE-Models/resolve/main/RIFE_v4.26.zip"),
+    ("esrgan/realesr-general-x4v3.pth", [GH_SR + "v0.2.5.0/realesr-general-x4v3.pth"],
+     "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292", None),
+    ("esrgan/realesr-general-wdn-x4v3.pth", [GH_SR + "v0.2.5.0/realesr-general-wdn-x4v3.pth"],
+     "1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca", None),
+    ("esrgan/RealESRGAN_x4plus.pth", [GH_SR + "v0.1.0/RealESRGAN_x4plus.pth"],
+     "4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1", None),
+    ("esrgan/RealESRGAN_x2plus.pth", [GH_SR + "v0.2.1/RealESRGAN_x2plus.pth"],
+     "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb", None),
+    ("esrgan/realesr-animevideov3.pth", [GH_SR + "v0.2.5.0/realesr-animevideov3.pth"],
+     "b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d", None),
+]
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
+
+def fetch(url, dst):
+    req = urllib.request.Request(url, headers={"User-Agent": "cloud-video-studio"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+
+problems = []
+for rel, urls, digest, zip_fallback in MODEL_FILES:
+    dst = f"{MODELS}/{rel}"
+    if os.path.isfile(dst) and sha256(dst) == digest:
+        print(f"✓ {rel} (verified)"); continue
+    ok = False
+    for u in urls:
+        try:
+            fetch(u, dst + ".tmp")
+            if sha256(dst + ".tmp") == digest:
+                os.replace(dst + ".tmp", dst); ok = True; print(f"✓ {rel} downloaded + verified"); break
+            print(f"✗ checksum mismatch from {u}")
+        except Exception as e:
+            print(f"✗ {u}: {e}")
+    if not ok and zip_fallback:
+        try:   # Hugging Face mirror of the official Practical-RIFE zip
+            tmpd = tempfile.mkdtemp(); zp = f"{tmpd}/m.zip"; fetch(zip_fallback, zp)
+            with zipfile.ZipFile(zp) as z:
+                name = next(n for n in z.namelist() if n.endswith("flownet.pkl"))
+                with z.open(name) as fi, open(dst, "wb") as fo: shutil.copyfileobj(fi, fo)
+            import torch
+            sd = torch.load(dst, map_location="cpu", weights_only=True)
+            assert any("block0" in k for k in sd)
+            ok = True; print(f"✓ {rel} from Hugging Face mirror (official zip; loads correctly)")
+        except Exception as e:
+            print(f"✗ fallback failed: {e}")
+    if not ok:
+        problems.append(rel)
+if problems:
+    print("\n⚠️ Missing models:", problems, "→ the related features will be disabled. Re-run this cell to retry.")
+else:
+    print("\nAll models ready.")
+''')
+
+# ======================================================================= 5. ffmpeg
+md(r"""## 5 · FFmpeg
+The app needs an FFmpeg with **libvidstab**, **x264/x265** and, on L4, a working **NVENC**. The Colab system FFmpeg is tested first;
+if something is missing, a static GPL build (BtbN, with vidstab + NVENC) is downloaded instead.
+""")
+code(r'''
+#@title 5 · Check / set up FFmpeg
+import shutil, subprocess, os, tarfile, urllib.request, torch
+
+def ff_check(ff):
+    def run(*a): return subprocess.run([ff, "-hide_banner", *a], capture_output=True, text=True, timeout=120)
+    try:
+        v = run("-version").stdout.splitlines()[0]
+    except Exception:
+        return None
+    flt, enc = run("-filters").stdout, run("-encoders").stdout
+    tiny = ["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:d=0.2:r=10"]
+    nv = torch.cuda.is_available() and "h264_nvenc" in enc and run(*tiny, "-c:v", "h264_nvenc", "-f", "null", "-").returncode == 0
+    return {"path": ff, "version": v, "vidstab": "vidstabtransform" in flt, "x264": "libx264" in enc,
+            "x265": "libx265" in enc, "nvenc": nv, "zscale": " zscale " in flt}
+
+gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+gpu_has_nvenc = torch.cuda.is_available() and not any(x in gpu_name for x in ("A100", "H100", "H200", "A30"))
+cands = []
+sysff = shutil.which("ffmpeg")
+if sysff: cands.append(ff_check(sysff))
+
+def good(c): return c and c["vidstab"] and c["x264"] and c["x265"] and (c["nvenc"] or not gpu_has_nvenc)
+
+if not good(cands[0] if cands else None):
+    static = f"{BIN}/ffmpeg-static/ffmpeg"
+    if not os.path.isfile(static):
+        print("System FFmpeg is missing features: downloading static build…")
+        urls = ["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"]
+        for u in urls:
+            try:
+                tmp = f"{BIN}/ff.tar.xz"; urllib.request.urlretrieve(u, tmp)
+                with tarfile.open(tmp) as t:
+                    for m in t.getmembers():
+                        base = os.path.basename(m.name)
+                        if base in ("ffmpeg", "ffprobe") and m.isfile():
+                            m.name = base; t.extract(m, f"{BIN}/ffmpeg-static")
+                os.remove(tmp); break
+            except Exception as e:
+                print("  failed:", u, e)
+    if os.path.isfile(static):
+        cands.append(ff_check(static))
+
+best = next((c for c in cands if good(c)), None) or next((c for c in cands if c and c["vidstab"] and c["x264"]), None)
+if not best:
+    raise RuntimeError("No usable FFmpeg (needs libvidstab + libx264). See the README troubleshooting section.")
+os.environ["STUDIO_FFMPEG"] = best["path"]
+os.environ["STUDIO_FFPROBE"] = os.path.join(os.path.dirname(best["path"]), "ffprobe") if "static" in best["path"] else shutil.which("ffprobe")
+print("Using      :", best["path"]); print("Version    :", best["version"])
+for k in ("vidstab", "x264", "x265", "nvenc", "zscale"):
+    print(f"  {k:8s} : {'✓' if best[k] else '✗'}")
+if not best["nvenc"]:
+    print("Encoding will use the CPU (x264/x265)." + (" This GPU has no NVENC." if torch.cuda.is_available() and not gpu_has_nvenc else ""))
+''')
+
+# ======================================================================= 6. drive
+md(r"""## 6 · Google Drive (optional)
+Mounts Drive and creates `MyDrive/<folder>/input` (put big videos here) and `MyDrive/<folder>/output` (results can be saved here).
+The web app can **only** list/read files directly inside `input` and write into `output`: the rest of your Drive is never exposed.
+""")
+code(r'''
+#@title 6 · Mount Google Drive
+os.environ.pop("STUDIO_DRIVE_IN", None); os.environ.pop("STUDIO_DRIVE_OUT", None)
+if USE_GOOGLE_DRIVE:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")
+        base = os.path.join("/content/drive/MyDrive", DRIVE_FOLDER)
+        os.makedirs(f"{base}/input", exist_ok=True); os.makedirs(f"{base}/output", exist_ok=True)
+        os.environ["STUDIO_DRIVE_IN"], os.environ["STUDIO_DRIVE_OUT"] = f"{base}/input", f"{base}/output"
+        n = len([f for f in os.listdir(f"{base}/input") if not f.startswith(".")])
+        print(f"✅ Drive ready. Input: MyDrive/{DRIVE_FOLDER}/input ({n} files) · Output: MyDrive/{DRIVE_FOLDER}/output")
+    except Exception as e:
+        print("⚠️ Drive not mounted:", e, "→ continuing without Drive (direct uploads still work).")
+else:
+    print("Google Drive disabled in settings: direct uploads only.")
+''')
+
+# ======================================================================= 7/8. code
+md(r"""## 7 · Processing engine
+The cell below writes the engine module. Pipeline (streamed through pipes: **no temporary frame folders**, constant RAM/VRAM use even for 4K):
+
+```
+ffmpeg decode ─(vidstab transform, denoise, colour conversion)─► RGB frames ─► GPU
+   ├─ [Real-ESRGAN first, if it means fewer AI upscales]
+   ├─ speed-aware temporal resampling: output frame i ↔ source position i·speed·fps_src/fps_out
+   │      integer → real frame · fractional → RIFE at that exact timestep · scene cut → nearest real frame
+   │      ≥2 source frames per output frame → motion-blur blend (optional)
+   └─ [Real-ESRGAN after]
+► ffmpeg encode (NVENC / x264 / x265) ► atempo audio ► mux ► ffprobe validation
+```
+Exact fractions are used for all timing, so 2× speed at 60 fps from 30 fps footage gives exactly 300 frames for 10 s → 5 s.
+""")
+code("%%writefile {APP}/studio_engine.py\n" + src("studio_engine.py"))
+md(r"""## 8 · Web app (server + interface)
+**Why not Gradio?** Gradio 4/5 sends all progress over Server-Sent Events, which **Cloudflare Quick Tunnels do not support**, and a normal
+browser upload is capped at ~100 MB per request by Cloudflare. This app uses simple polling plus resumable chunked uploads, so it works
+reliably through the tunnel. The next cells write the server and the interface (HTML/CSS/JS, no external CDNs).
+""")
+code("%%writefile {APP}/studio_server.py\n" + src("studio_server.py"))
+code("%%writefile {APP}/static/index.html\n" + src("static/index.html"))
+code("%%writefile {APP}/static/app.css\n" + src("static/app.css"))
+code("%%writefile {APP}/static/app.js\n" + src("static/app.js"))
+code("%%writefile {APP}/static/favicon.svg\n" + src("static/favicon.svg"))
+code("%%writefile {APP}/tests/run_tests.py\n" + src("tests/run_tests.py"))
+
+# ======================================================================= 9. self-test
+md(r"""## 9 · Self-test on this GPU
+Creates synthetic videos with FFmpeg (white flash + beep every second, a shaky clip, a scene cut, a 10-bit HDR clip) and runs them through
+the real pipeline on **this** GPU. It checks frame count, fps, duration, resolution, **measured** A/V sync (flash vs. beep), stabilisation
+jitter reduction and black borders. Takes about 1–3 minutes. Enable the benchmark to measure 1080p/4K speed.
+""")
+code(r'''
+#@title 9 · Run self-test
+RUN_BENCHMARK = False  #@param {type:"boolean"}
+import subprocess, sys, os, shutil
+def _run_tests(args):
+    env = os.environ.copy(); env["STUDIO_TEST_DIR"] = f"{ROOT}/selftest"; env["PYTHONUNBUFFERED"] = "1"
+    p = subprocess.Popen([sys.executable, f"{APP}/tests/run_tests.py", *args], cwd=APP, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in p.stdout:
+        if line[:2].isdigit() and line[2:3] == ":":   # engine log lines: keep the output short
+            continue
+        print(line, end="")
+    return p.wait()
+if RUN_SELF_TEST:
+    rc = _run_tests(["--colab"])
+    print("\n✅ Self-test passed" if rc == 0 else "\n⚠️ Some self-tests failed: see above and the README troubleshooting.")
+else:
+    print("Self-test skipped (RUN_SELF_TEST is off in step 1).")
+if RUN_BENCHMARK:
+    _run_tests(["--bench"])
+shutil.rmtree(f"{ROOT}/selftest", ignore_errors=True)
+''')
+
+# ======================================================================= 10. launch
+md(r"""## 10 · Launch the studio + Cloudflare tunnel
+Starts the app on `127.0.0.1:7860` (not reachable from outside directly), opens a **Cloudflare Quick Tunnel** to it and prints the public
+HTTPS link and the login. Re-running this cell restarts both and gives a **new** link.
+""")
+code(r'''
+#@title 10 · Start
+import subprocess, sys, os, re, time, json, signal, urllib.request
+from IPython.display import HTML, display
+
+PORT = 7860
+PIDS = f"{ROOT}/pids.json"
+
+def _stop_previous():
+    try:
+        for pid in json.load(open(PIDS)).values():
+            try: os.killpg(pid, signal.SIGTERM)
+            except Exception: pass
+    except Exception: pass
+    subprocess.run(["pkill", "-f", f"uvicorn studio_server:app --host 127.0.0.1 --port {PORT}"], capture_output=True)
+    subprocess.run(["pkill", "-f", f"cloudflared tunnel --no-autoupdate --url http://127.0.0.1:{PORT}"], capture_output=True)
+    time.sleep(1)
+
+def _get(url, timeout=5):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "studio-check"}), timeout=timeout) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+_stop_previous()
+env = os.environ.copy()
+env.update(STUDIO_USER=USERNAME, STUDIO_PASSWORD=STUDIO_PASSWORD, STUDIO_STATIC=f"{APP}/static", PYTHONUNBUFFERED="1")
+srv_log = open(f"{ROOT}/server.log", "a")
+srv = subprocess.Popen([sys.executable, "-m", "uvicorn", "studio_server:app", "--host", "127.0.0.1", "--port", str(PORT),
+                        "--log-level", "warning", "--timeout-keep-alive", "75"],
+                       cwd=APP, env=env, stdout=srv_log, stderr=subprocess.STDOUT, start_new_session=True)
+for _ in range(60):
+    if _get(f"http://127.0.0.1:{PORT}/healthz") == 200: break
+    if srv.poll() is not None: break
+    time.sleep(1)
+if _get(f"http://127.0.0.1:{PORT}/healthz") != 200:
+    print(open(f"{ROOT}/server.log").read()[-3000:]); raise RuntimeError("The web app did not start (log above).")
+json.dump({"server": srv.pid}, open(PIDS, "w"))
+URL = None
+print("✓ Web app running on 127.0.0.1:%d (local only)" % PORT)
+
+def _start_tunnel(extra):
+    log_path = f"{ROOT}/cloudflared.log"
+    open(log_path, "w").close()
+    cmd = [CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}", *extra]
+    if EMAILS: cmd += ["--allowed-mail", ",".join(EMAILS)]
+    p = subprocess.Popen(cmd, stdout=open(log_path, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(60):
+        m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", open(log_path).read())
+        if m: return p, m.group(0)
+        if p.poll() is not None: break
+        time.sleep(1)
+    try: os.killpg(p.pid, signal.SIGTERM)
+    except Exception: pass
+    return None, None
+
+cf, URL = _start_tunnel([])
+if not URL:
+    print("Retrying the tunnel over HTTP/2…")
+    cf, URL = _start_tunnel(["--protocol", "http2"])
+if not URL:
+    print(open(f"{ROOT}/cloudflared.log").read()[-3000:])
+    raise RuntimeError("Cloudflare tunnel failed to start (log above). Re-run this cell in a minute.")
+json.dump({"server": srv.pid, "tunnel": cf.pid}, open(PIDS, "w"))
+
+print("Waiting for the public link to become reachable…", end="")
+for _ in range(45):
+    st = _get(URL + "/healthz", timeout=8)
+    if st is not None and st < 500: break
+    print(".", end=""); time.sleep(2)
+print(" ok" if st and st < 500 else " (not confirmed yet: DNS can take a minute; try the link anyway)")
+
+bar = "═" * 64
+print(f"\n{bar}\n  🎬 CLOUD VIDEO STUDIO IS RUNNING\n{bar}")
+print(f"  Link     : {URL}")
+print(f"  Username : {USERNAME}")
+print(f"  Password : {STUDIO_PASSWORD}")
+if EMAILS: print(f"  E-mail PIN lock (Cloudflare): {', '.join(EMAILS)}")
+print(f"{bar}")
+print("  • The link is temporary: it changes every time this cell runs and stops with the runtime.")
+print("  • Anyone with the link can reach the login page: don't post it publicly.")
+print("  • Keep this Colab tab open. Run step 12 when you are done.")
+display(HTML(f'<a href="{URL}" target="_blank" style="font-size:18px;font-weight:600">➜ Open Cloud Video Studio</a>'))
+''')
+
+# ======================================================================= 11. diagnostics
+md(r"""## 11 · Diagnostics
+Run any time: GPU state, process health, local and public reachability, disk space, and the last lines of every log.
+""")
+code(r'''
+#@title 11 · Diagnostics
+import subprocess, os, json, shutil, sys
+try:
+    print(subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                          "--format=csv"], capture_output=True, text=True).stdout)
+except FileNotFoundError:
+    print("nvidia-smi: not available (no NVIDIA GPU attached)")
+try:
+    pids = json.load(open(f"{ROOT}/pids.json"))
+    for k, pid in pids.items():
+        alive = os.path.exists(f"/proc/{pid}")
+        print(f"{k:7s} pid {pid}: {'running' if alive else 'NOT running'}")
+except Exception:
+    print("App not started yet (step 10).")
+try:
+    print("local health :", _get(f"http://127.0.0.1:{PORT}/healthz"))
+    print("public health:", (_get(URL + "/healthz", timeout=10), URL) if URL else "no tunnel running")
+except NameError:
+    print("App not started in this session (run step 10).")
+du = shutil.disk_usage(ROOT)
+print(f"disk: {du.free / 1024**3:.1f} GB free of {du.total / 1024**3:.1f} GB")
+for d in ("uploads", "outputs", "jobs", "media"):
+    p = f"{ROOT}/{d}"
+    if os.path.isdir(p):
+        size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs)
+        print(f"  {d:8s}: {size / 1024**3:.2f} GB")
+sys.path.insert(0, APP)
+try:
+    import studio_engine as _E
+    caps = _E.detect_caps(force=True)
+    print("engine caps:", json.dumps({k: v for k, v in caps.items() if k not in ("gpu",)}, default=str)[:900])
+except Exception as e:
+    print("engine import failed:", e)
+for name in ("server.log", "cloudflared.log"):
+    p = f"{ROOT}/{name}"
+    if os.path.isfile(p):
+        print(f"\n----- {name} (last 25 lines) -----")
+        print("\n".join(open(p, errors="replace").read().splitlines()[-25:]))
+''')
+
+# ======================================================================= 12. shutdown
+md(r"""## 12 · Stop and clean up
+Stops the tunnel (the link stops working immediately) and the web app. Optionally deletes uploads/results from the runtime disk.
+Files saved to Google Drive are never deleted. Colab also wipes everything when the runtime is disconnected.
+""")
+code(r'''
+#@title 12 · Stop the studio
+DELETE_UPLOADS_AND_RESULTS = False  #@param {type:"boolean"}
+UNMOUNT_DRIVE = False  #@param {type:"boolean"}
+import os, json, signal, subprocess, shutil, time
+try:
+    for k, pid in json.load(open(f"{ROOT}/pids.json")).items():
+        try: os.killpg(pid, signal.SIGTERM); print(f"stopped {k}")
+        except ProcessLookupError: print(f"{k} was not running")
+    os.remove(f"{ROOT}/pids.json")
+except FileNotFoundError:
+    print("Nothing was running.")
+subprocess.run(["pkill", "-f", "uvicorn studio_server:app"], capture_output=True)
+subprocess.run(["pkill", "-f", "cloudflared tunnel --no-autoupdate"], capture_output=True)
+if DELETE_UPLOADS_AND_RESULTS:
+    for d in ("uploads", "outputs", "jobs", "media", "selftest"):
+        shutil.rmtree(f"{ROOT}/{d}", ignore_errors=True)
+    for f in ("state.json",):
+        try: os.remove(f"{ROOT}/{f}")
+        except FileNotFoundError: pass
+    print("Deleted uploads, results and temporary files from the runtime.")
+if UNMOUNT_DRIVE:
+    try:
+        from google.colab import drive; drive.flush_and_unmount(); print("Drive unmounted.")
+    except Exception as e:
+        print("Drive:", e)
+print("✅ Studio stopped. The tunnel link no longer works.")
+''')
+
+nb = {
+    "nbformat": 4, "nbformat_minor": 0,
+    "metadata": {
+        "colab": {"provenance": [], "gpuType": "L4", "toc_visible": True, "name": "Cloud_Video_Studio.ipynb"},
+        "accelerator": "GPU",
+        "kernelspec": {"name": "python3", "display_name": "Python 3"},
+        "language_info": {"name": "python"},
+    },
+    "cells": cells,
+}
+out = os.path.join(HERE, "Cloud_Video_Studio.ipynb")
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "w") as f:
+    json.dump(nb, f, indent=1, ensure_ascii=False)
+print("wrote", out, len(cells), "cells")
