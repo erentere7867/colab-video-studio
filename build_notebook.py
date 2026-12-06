@@ -38,7 +38,7 @@ The web app runs on this Colab runtime and is published through a temporary **Cl
 | Fast-forward motion blur (≥2 source frames per output frame) | Blends real frames (simulated shutter) | ❌ conventional, labelled |
 | Upscaling 720p / 1080p / 1440p / 4K | **Real-ESRGAN** General v3 / x4plus / x2plus / AnimeVideo v3 (via `spandrel`) | ✅ AI |
 | AI denoise | Real-ESRGAN General v3 denoise-strength blend | ✅ AI |
-| Stabilisation off/light/medium/strong/auto | **libvidstab** (2-pass, zoom to hide borders) | ❌ conventional, labelled |
+| Stabilisation off/light/medium/strong/auto | **Fast engine**: motion tracking on 640 px frames (OpenCV) + per-frame warp on the **GPU**, exact border-free zoom; classic **libvidstab** optional | ❌ image-based, labelled |
 | Denoise / sharpen | ffmpeg `hqdn3d` / `unsharp` | ❌ conventional, labelled |
 | Audio | ffmpeg `atempo` (keeps pitch) or tape-style, sample-accurate alignment | – |
 | Encoding | NVENC (L4) or x264/x265 (A100 has **no** NVENC) | – |
@@ -47,7 +47,8 @@ The web app runs on this Colab runtime and is published through a temporary **Cl
 1. **Runtime → Change runtime type → GPU (L4 or A100)**.
 2. **Runtime → Run all** (or run the cells one by one). Google Drive asks for permission if you enabled it.
 3. Open the **https://…trycloudflare.com** link printed by step 10 and sign in with the printed username/password.
-4. Keep this Colab tab open while you work. When you are done, run **step 12** to stop everything.
+4. Keep this Colab tab open while you work. When you are done, tick **STOP_STUDIO** in **step 12** and run it.
+   ("Run all" is safe: step 12 does nothing unless that box is ticked.)
 
 ⚠️ **Security:** the link is public: anyone who has it can reach the *login page*. The app is password-protected (random password, rate-limited login),
 binds only to `127.0.0.1`, and only exposes the two Drive folders you configure. You can add Cloudflare's e-mail PIN lock in step 1 for a second layer.
@@ -400,7 +401,8 @@ shutil.rmtree(f"{ROOT}/selftest", ignore_errors=True)
 # ======================================================================= 10. launch
 md(r"""## 10 · Launch the studio + Cloudflare tunnel
 Starts the app on `127.0.0.1:7860` (not reachable from outside directly), opens a **Cloudflare Quick Tunnel** to it and prints the public
-HTTPS link and the login. Re-running this cell restarts both and gives a **new** link.
+HTTPS link and the login, only after checking that the link really reaches the app. Re-running this cell restarts both and gives a
+**new** link (old links then show Cloudflare error 1033).
 """)
 code(r'''
 #@title 10 · Start
@@ -446,36 +448,48 @@ json.dump({"server": srv.pid}, open(PIDS, "w"))
 URL = None
 print("✓ Web app running on 127.0.0.1:%d (local only)" % PORT)
 
-def _start_tunnel(extra):
+def _start_tunnel(protocol):
+    """Start cloudflared and return (process, url) only once Cloudflare reports a registered
+    connection AND the public URL actually reaches the app. (cloudflared prints the URL before it is
+    connected; if the connection never comes up, Cloudflare shows error 1033.)"""
     log_path = f"{ROOT}/cloudflared.log"
     open(log_path, "w").close()
-    cmd = [CLOUDFLARED, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{PORT}", *extra]
+    cmd = [CLOUDFLARED, "tunnel", "--no-autoupdate", "--protocol", protocol, "--edge-ip-version", "auto",
+           "--url", f"http://127.0.0.1:{PORT}"]
     if EMAILS: cmd += ["--allowed-mail", ",".join(EMAILS)]
     p = subprocess.Popen(cmd, stdout=open(log_path, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    url, registered = None, False
     for _ in range(60):
-        m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", open(log_path).read())
-        if m: return p, m.group(0)
-        if p.poll() is not None: break
+        log = open(log_path).read()
+        m = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", log)
+        url = m.group(0) if m else None
+        registered = "Registered tunnel connection" in log
+        if (url and registered) or p.poll() is not None: break
         time.sleep(1)
+    if url and registered:
+        print(f"  tunnel connected ({protocol}); checking the public link", end="")
+        for _ in range(30):
+            st = _get(url + "/healthz", timeout=8)
+            if st is not None and st < 500:   # 200 from the app (or a Cloudflare e-mail login page)
+                print(" ok")
+                return p, url
+            print(".", end=""); time.sleep(2)
+        print(" not reachable")
+    else:
+        print(f"  {protocol}: " + ("no connection to Cloudflare" if url else "no tunnel URL"))
     try: os.killpg(p.pid, signal.SIGTERM)
     except Exception: pass
     return None, None
 
-cf, URL = _start_tunnel([])
-if not URL:
-    print("Retrying the tunnel over HTTP/2…")
-    cf, URL = _start_tunnel(["--protocol", "http2"])
+cf = URL = None
+for proto in ("http2", "quic"):          # HTTP/2 over TCP works where UDP/QUIC is blocked
+    cf, URL = _start_tunnel(proto)
+    if URL: break
 if not URL:
     print(open(f"{ROOT}/cloudflared.log").read()[-3000:])
-    raise RuntimeError("Cloudflare tunnel failed to start (log above). Re-run this cell in a minute.")
+    raise RuntimeError("Cloudflare tunnel could not connect (log above). Wait a minute and re-run this cell; "
+                       "Cloudflare sometimes rate-limits Quick Tunnels.")
 json.dump({"server": srv.pid, "tunnel": cf.pid}, open(PIDS, "w"))
-
-print("Waiting for the public link to become reachable…", end="")
-for _ in range(45):
-    st = _get(URL + "/healthz", timeout=8)
-    if st is not None and st < 500: break
-    print(".", end=""); time.sleep(2)
-print(" ok" if st and st < 500 else " (not confirmed yet: DNS can take a minute; try the link anyway)")
 
 bar = "═" * 64
 print(f"\n{bar}\n  🎬 CLOUD VIDEO STUDIO IS RUNNING\n{bar}")
@@ -537,36 +551,40 @@ for name in ("server.log", "cloudflared.log"):
 
 # ======================================================================= 12. shutdown
 md(r"""## 12 · Stop and clean up
-Stops the tunnel (the link stops working immediately) and the web app. Optionally deletes uploads/results from the runtime disk.
+Stops the tunnel (the link stops working immediately) and the web app, **only when STOP_STUDIO is ticked**. Optionally deletes uploads/results from the runtime disk.
 Files saved to Google Drive are never deleted. Colab also wipes everything when the runtime is disconnected.
 """)
 code(r'''
 #@title 12 · Stop the studio
+#@markdown Tick **STOP_STUDIO** and run this cell to shut down. (Unticked, it does nothing, so "Run all" can't stop the app by accident.)
+STOP_STUDIO = False  #@param {type:"boolean"}
 DELETE_UPLOADS_AND_RESULTS = False  #@param {type:"boolean"}
 UNMOUNT_DRIVE = False  #@param {type:"boolean"}
 import os, json, signal, subprocess, shutil, time
-try:
-    for k, pid in json.load(open(f"{ROOT}/pids.json")).items():
-        try: os.killpg(pid, signal.SIGTERM); print(f"stopped {k}")
-        except ProcessLookupError: print(f"{k} was not running")
-    os.remove(f"{ROOT}/pids.json")
-except FileNotFoundError:
-    print("Nothing was running.")
-subprocess.run(["pkill", "-f", "uvicorn studio_server:app"], capture_output=True)
-subprocess.run(["pkill", "-f", "cloudflared tunnel --no-autoupdate"], capture_output=True)
-if DELETE_UPLOADS_AND_RESULTS:
-    for d in ("uploads", "outputs", "jobs", "media", "selftest"):
-        shutil.rmtree(f"{ROOT}/{d}", ignore_errors=True)
-    for f in ("state.json",):
-        try: os.remove(f"{ROOT}/{f}")
-        except FileNotFoundError: pass
-    print("Deleted uploads, results and temporary files from the runtime.")
-if UNMOUNT_DRIVE:
+if not STOP_STUDIO:
+    print("ℹ️ The studio is still running. To stop it, tick STOP_STUDIO above and run this cell again.")
+else:
     try:
-        from google.colab import drive; drive.flush_and_unmount(); print("Drive unmounted.")
-    except Exception as e:
-        print("Drive:", e)
-print("✅ Studio stopped. The tunnel link no longer works.")
+        for k, pid in json.load(open(f"{ROOT}/pids.json")).items():
+            try: os.killpg(pid, signal.SIGTERM); print(f"stopped {k}")
+            except ProcessLookupError: print(f"{k} was not running")
+        os.remove(f"{ROOT}/pids.json")
+    except FileNotFoundError:
+        print("Nothing was running.")
+    subprocess.run(["pkill", "-f", "uvicorn studio_server:app"], capture_output=True)
+    subprocess.run(["pkill", "-f", "cloudflared tunnel --no-autoupdate"], capture_output=True)
+    if DELETE_UPLOADS_AND_RESULTS:
+        for d in ("uploads", "outputs", "jobs", "media", "selftest"):
+            shutil.rmtree(f"{ROOT}/{d}", ignore_errors=True)
+        try: os.remove(f"{ROOT}/state.json")
+        except FileNotFoundError: pass
+        print("Deleted uploads, results and temporary files from the runtime.")
+    if UNMOUNT_DRIVE:
+        try:
+            from google.colab import drive; drive.flush_and_unmount(); print("Drive unmounted.")
+        except Exception as e:
+            print("Drive:", e)
+    print("✅ Studio stopped. The tunnel link no longer works.")
 ''')
 
 nb = {

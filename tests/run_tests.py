@@ -76,6 +76,17 @@ def make_shaky_video(path, w=320, h=180, fps=30, dur=4):
        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", path)
 
 
+def make_shaky_rot_video(path, w=320, h=180, fps=30, dur=4):
+    """Handheld shake with rotation as well as translation."""
+    still = os.path.join(WORK, "texture.png")
+    if not os.path.isfile(still):
+        make_texture(still)
+    vf = ("rotate='0.02*sin(n*1.1)+0.012*sin(n*2.9)':ow=640:oh=360:c=black,"
+          f"crop={w}:{h}:x='160+5*sin(n*0.9)+3*sin(n*2.3)':y='90+4*sin(n*1.7)'")
+    ff("-loop", "1", "-framerate", str(fps), "-t", str(dur), "-i", still, "-vf", vf,
+       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", path)
+
+
 def make_cut_video(path, w=320, h=180, fps=30):
     a = os.path.join(WORK, "cut_a.mp4")
     b = os.path.join(WORK, "cut_b.mp4")
@@ -274,6 +285,7 @@ def main():
     src["sync"] = os.path.join(WORK, "sync30.mp4")
     src["noaudio"] = os.path.join(WORK, "noaudio30.mp4")
     src["shaky"] = os.path.join(WORK, "shaky30.mp4")
+    src["shakyrot"] = os.path.join(WORK, "shakyrot30.mp4")
     src["cut"] = os.path.join(WORK, "cut30.mp4")
     src["hdr"] = os.path.join(WORK, "hdr10.mp4")
     src["rot"] = os.path.join(WORK, "rotated.mp4")
@@ -283,6 +295,7 @@ def main():
     makers = [("sync", lambda p: make_sync_video(p)), ("noaudio", lambda p: make_sync_video(p, audio=False, dur=3)),
               ("sync60", lambda p: make_sync_video(p, fps=60, rate="60", dur=3)),
               ("tiny", lambda p: make_sync_video(p, w=160, h=90, dur=2)), ("shaky", make_shaky_video),
+              ("shakyrot", make_shaky_rot_video),
               ("cut", make_cut_video), ("hdr", make_hdr_video), ("rot", make_rotated_video), ("vfr", make_vfr_video)]
     skipped = set()
     for key, fn in makers:
@@ -317,6 +330,15 @@ def main():
         ("stab_medium", src["shaky"], {"stabilization": "medium", "fps": "source"}, None, None),
         ("stab_strong_2x_60", src["shaky"], {"stabilization": "strong", "speed": 2, "fps": 60}, None, {"frames": 120}),
         ("stab_auto", src["shaky"], {"stabilization": "auto", "fps": "source"}, None, None),
+        ("stab_classic_vidstab", src["shaky"], {"stabilization": "medium", "fps": "source", "stab_engine": "vidstab"},
+         None, None),
+        ("stab_rotation_medium", src["shakyrot"], {"stabilization": "medium", "fps": "source"}, None, None),
+        ("stab_tripod", src["shaky"], {"stabilization": "medium", "stab_tripod": True, "fps": "source"}, None, None),
+        ("stab_adaptive", src["shaky"], {"stabilization": "strong", "stab_border": "adaptive", "fps": "source"},
+         None, None),
+        ("stab_keep_borders", src["shaky"], {"stabilization": "medium", "stab_border": "keep", "fps": "source"},
+         None, None),
+        ("stab_8x_60fps_blur", src["shaky"], {"stabilization": "medium", "speed": 8, "fps": 60}, None, {"frames": 30}),
         ("scene_cut_30to120", src["cut"], {"fps": 120}, None, None),
         ("hdr10_keep_60", src["hdr"], {"fps": 60}, None, {"frames": 120}),
         ("rotated_portrait_60", src["rot"], {"fps": 60}, None, {"width": 180, "height": 320}),
@@ -336,7 +358,8 @@ def main():
         cases = [c for c in cases if c[0] in ("30to60", "2x_60fps", "stab_medium", "noaudio_2x_60")]
     if a.colab:   # self-test run inside the notebook: core timing/sync/stabilisation/upscale cases
         keep = {"30to60", "30to120", "60to120", "2x_60fps", "2x_120fps", "4x_120fps", "0.5x_60fps_slowmo",
-                "8x_30fps_motionblur", "noaudio_2x_60", "stab_off", "stab_medium", "scene_cut_30to120",
+                "8x_30fps_motionblur", "noaudio_2x_60", "stab_off", "stab_medium", "stab_rotation_medium",
+                "stab_8x_60fps_blur", "scene_cut_30to120",
                 "hdr10_keep_60", "upscale_720_general_2x_60", "custom_fps_47.952_speed_1.25"}
         cases = [c for c in cases if c[0] in keep]
     if a.bench:
@@ -362,33 +385,32 @@ def main():
         if r["name"].startswith("bench_") and "seconds" in r and r.get("output_frames"):
             print(f"BENCH {r['name']}: {r['output_frames']} frames in {r['seconds']}s "
                   f"= {r['output_frames'] / r['seconds']:.1f} output fps (whole pipeline incl. encode)")
-    # stabilisation effectiveness
+    # stabilisation effectiveness + borders (every stabilised output)
     names = {r["name"] for r in RESULTS}
-    if {"stab_off", "stab_medium"} <= names:
+    if "stab_off" in names:
         try:
             j_in = jitter(src["shaky"])
-            j_off = jitter(os.path.join(WORK, "out", "stab_off.mp4"))
-            j_med = jitter(os.path.join(WORK, "out", "stab_medium.mp4"))
-            sp = os.path.join(WORK, "out", "stab_strong_2x_60.mp4")
-            j_str = jitter(sp) if os.path.isfile(sp) else None
-            ok = j_med < 0.5 * j_in
-            RESULTS.append({"name": "stabilisation effectiveness", "ok": ok,
-                            "detail": f"jitter % of width: input {j_in}, off {j_off}, medium {j_med}, "
-                                      f"strong(2x) {j_str}"})
-            print(("[PASS] " if ok else "[FAIL] ") + "stabilisation effectiveness: " + RESULTS[-1]["detail"])
+            j_rot_in = jitter(src["shakyrot"]) if "shakyrot" not in skipped else None
+            for nm, limit in (("stab_medium", 0.25), ("stab_classic_vidstab", 0.25), ("stab_rotation_medium", 0.35),
+                              ("stab_tripod", 0.25), ("stab_adaptive", 0.25), ("stab_keep_borders", 0.25),
+                              ("stab_strong_2x_60", 0.3), ("stab_auto", 0.3)):
+                pth = os.path.join(WORK, "out", f"{nm}.mp4")
+                if nm not in names or not os.path.isfile(pth):
+                    continue
+                ref = j_rot_in if nm == "stab_rotation_medium" else j_in
+                j = jitter(pth)
+                fr, _ = read_gray(pth, w=320)
+                edge = float(np.concatenate([fr[:, :, :3].ravel(), fr[:, :, -3:].ravel(),
+                                             fr[:, :3, :].ravel(), fr[:, -3:, :].ravel()]).mean())
+                dark = float((np.concatenate([fr[:, :, :2].ravel(), fr[:, :, -2:].ravel()]) < 8).mean())
+                ok = j < limit * ref and dark < 0.01
+                RESULTS.append({"name": f"{nm}: jitter + borders", "ok": ok,
+                                "detail": f"jitter {ref:.3f}% -> {j:.3f}% of width (must be < {limit * 100:.0f}% of input); "
+                                          f"edge brightness {edge:.0f}, black edge pixels {dark * 100:.2f}%"})
+                print(("[PASS] " if ok else "[FAIL] ") + RESULTS[-1]["name"] + ": " + RESULTS[-1]["detail"])
         except Exception as e:
+            RESULTS.append({"name": "stabilisation measurement", "ok": False, "detail": repr(e)})
             print("stab measurement failed", e)
-        try:
-            m = E.probe(os.path.join(WORK, "out", "stab_medium.mp4"))
-            fr, _ = read_gray(os.path.join(WORK, "out", "stab_medium.mp4"), w=320)
-            # border check: dark/black columns at the edges would indicate black borders
-            edge = float(np.concatenate([fr[:, :, :3].ravel(), fr[:, :, -3:].ravel()]).mean())
-            ok = edge > 30
-            RESULTS.append({"name": "no black borders after stabilisation", "ok": ok,
-                            "detail": f"mean edge brightness {edge:.1f}, size {m['width']}x{m['height']}"})
-            print(("[PASS] " if ok else "[FAIL] ") + RESULTS[-1]["name"] + ": " + RESULTS[-1]["detail"])
-        except Exception as e:
-            print("border check failed", e)
 
     for r in RESULTS:
         if r["name"] == "scene_cut_30to120" and "stats" in r:

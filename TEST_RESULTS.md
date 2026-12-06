@@ -8,7 +8,7 @@ Test clips are small (mostly 320×180) so the CPU can run the **real** pipeline 
 
 | Suite | Result |
 |---|---|
-| Engine end-to-end (`tests/run_tests.py`, all cases) | **30 / 30 passed** |
+| Engine end-to-end (`tests/run_tests.py`, all cases) | **42 / 42 passed** (v2, with the fast stabiliser) |
 | Server / API / security (`tests/test_server.py`) | **31 / 31 passed** |
 | Browser end-to-end (headless Chrome: login → chunked upload → settings → job → validation → download) | **passed**, no console errors |
 | UI screenshots desktop 1440 px + phone 390 px, strict CSP | **checked**, layout bugs found and fixed |
@@ -40,6 +40,12 @@ Tolerance = 1 output frame + 6 ms (20 ms for the tiny upscaling clip).
 | stab_medium | stabilization=medium, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
 | stab_strong_2x_60 | stabilization=strong, speed=2, fps=60 | 5/5 | ✅ | 120→120 frames; 320×180 @ 60 fps; method passthrough; AI frames 0; 2.000 s (expected 2.000 s) |
 | stab_auto | stabilization=auto, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_classic_vidstab | stabilization=medium, fps=source, stab_engine=vidstab | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_rotation_medium | stabilization=medium, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_tripod | stabilization=medium, stab_tripod=True, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_adaptive | stabilization=strong, stab_border=adaptive, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_keep_borders | stabilization=medium, stab_border=keep, fps=source | 4/4 | ✅ | 120→120 frames; 320×180 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
+| stab_8x_60fps_blur | stabilization=medium, speed=8, fps=60 | 5/5 | ✅ | 120→30 frames; 320×180 @ 60 fps; method blend; AI frames 0; 0.500 s (expected 0.500 s) |
 | scene_cut_30to120 | fps=120 | 4/4 | ✅ | 90→360 frames; 320×180 @ 120 fps; method rife; AI frames 264; 3.000 s (expected 3.000 s) |
 | hdr10_keep_60 | fps=60 | 6/6 | ✅ | 60→120 frames; 320×180 @ 60 fps; method rife; AI frames 59; 2.000 s (expected 2.000 s) |
 | rotated_portrait_60 | fps=60 | 6/6 | ✅ | 60→120 frames; 180×320 @ 60 fps; method rife; AI frames 59; 2.000 s (expected 2.000 s) |
@@ -50,12 +56,22 @@ Tolerance = 1 output frame + 6 ms (20 ms for the tiny upscaling clip).
 | downscale_denoise_sharpen | resolution=720, fps=30, denoise=medium, sharpen=0.6 | 5/5 | ✅ | 120→120 frames; 1280×720 @ 30 fps; method passthrough; AI frames 0; 4.000 s (expected 4.000 s) |
 | custom_fps_47.952_speed_1.25 | speed=1.25, fps=47.952 | 7/7 | ✅ | 120→153 frames; 320×180 @ 47.952 fps; method rife; AI frames 143; 3.191 s (expected 3.191 s); A/V error 16.3 ms (tol 26.9) |
 | rife_4.26 | fps=60, rife_model=4.26 | 6/6 | ✅ | 120→240 frames; 320×180 @ 60 fps; method rife; AI frames 112; 4.000 s (expected 4.000 s) |
-| stabilisation effectiveness | – | – | ✅ | jitter % of width: input 1.919, off 1.919, medium 0.008, strong(2x) 0.008 |
-| no black borders after stabilisation | – | – | ✅ | mean edge brightness 119.8, size 320x180 |
+| stab_medium: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.012% of width (must be < 25% of input); edge brightness 127, black edge pixels 0.00% |
+| stab_classic_vidstab: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.008% of width (must be < 25% of input); edge brightness 127, black edge pixels 0.00% |
+| stab_rotation_medium: jitter + borders | – | – | ✅ | jitter 1.541% -> 0.031% of width (must be < 35% of input); edge brightness 128, black edge pixels 0.00% |
+| stab_tripod: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.004% of width (must be < 25% of input); edge brightness 127, black edge pixels 0.00% |
+| stab_adaptive: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.010% of width (must be < 25% of input); edge brightness 127, black edge pixels 0.00% |
+| stab_keep_borders: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.018% of width (must be < 25% of input); edge brightness 129, black edge pixels 0.00% |
+| stab_strong_2x_60: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.019% of width (must be < 30% of input); edge brightness 127, black edge pixels 0.00% |
+| stab_auto: jitter + borders | – | – | ✅ | jitter 1.919% -> 0.010% of width (must be < 30% of input); edge brightness 127, black edge pixels 0.00% |
 
 Notes
 * A/V errors of 4–17 ms come mostly from `atempo`'s overlap-add windowing at strong speed changes (0.5×, 4×). That is a fraction of one
   frame and well below the ~45 ms where people start to notice lip-sync errors (ITU-R BT.1359).
+* **Fast stabiliser (v2, default):** motion analysis on 640 px frames + per-frame warp (GPU on Colab; CPU in this test).
+  Measured on a 1080p clip (300 frames, 2 CPU cores): analysis **157 fps vs 18 fps for vidstab (8.8× faster)**.
+  Residual jitter: translation shake 1.92 % → 0.012 %, rotation+translation shake 1.54 % → 0.031 %, tripod 0.004 %,
+  all with 0.00 % black edge pixels (zoom, adaptive-zoom and no-zoom/mirror modes).
 * `stab_*`: a textured still with simulated handshake (±3 % of width, 2–8 Hz). Residual jitter was measured with phase correlation:
   **1.92 % → 0.008 %** of frame width (medium), with no black borders (edge brightness check). The first version of this test used a flat
   colour-bar image that vidstab could not track (it made the jitter worse). The test clip was replaced with realistic texture: a test fix,

@@ -91,7 +91,7 @@
           <button data-v="1080">1080p</button><button data-v="1440">1440p</button><button data-v="2160">4K</button>
         </div>
 
-        <div class="card-h mt"><h2>Stabilisation</h2><span class="tag conv" title="Image-based motion analysis (libvidstab), not a neural network">vidstab</span></div>
+        <div class="card-h mt"><h2>Stabilisation</h2><span class="tag conv" title="Image-based motion analysis (not a neural network). Fast engine: analysis on small frames + GPU warp.">image-based</span></div>
         <div class="segmented" id="stabSet" data-key="stabilization">
           <button data-v="off" class="on">Off</button><button data-v="light">Light</button>
           <button data-v="medium">Medium</button><button data-v="strong">Strong</button><button data-v="auto">Auto</button>
@@ -130,7 +130,8 @@
             <label class="field">Scene-cut detection<select id="optScene"><option value="normal">Normal</option><option value="low">Low sensitivity</option><option value="high">High sensitivity</option><option value="off">Off</option></select></label>
             <label class="field">Fast-forward motion blur<select id="optBlur"><option value="on">On (blend frames)</option><option value="off">Off (skip frames)</option></select></label>
             <label class="field">Blur shutter <output id="shutterOut">0.50</output><input type="range" id="optShutter" min="0.1" max="1" step="0.05" value="0.5"></label>
-            <label class="field">Stabiliser borders<select id="optBorder"><option value="zoom">Zoom (no borders)</option><option value="adaptive">Adaptive zoom</option><option value="keep">Fill from previous frame</option></select></label>
+            <label class="field">Stabiliser engine<select id="optStabEngine"><option value="gpu">Fast (GPU warp)</option><option value="vidstab">Classic (vidstab, CPU, slow)</option></select></label>
+            <label class="field">Stabiliser borders<select id="optBorder"><option value="zoom">Zoom (no borders)</option><option value="adaptive">Adaptive zoom</option><option value="keep">No zoom (mirror edges)</option></select></label>
             <label class="field">Max crop <output id="cropOut">12%</output><input type="range" id="optCrop" min="2" max="30" step="1" value="12"></label>
             <label class="field">Tripod mode<select id="optTripod"><option value="0">Off</option><option value="1">Lock the camera</option></select></label>
             <label class="field">Codec<select id="optCodec"><option value="h264">H.264 (most compatible)</option><option value="hevc">H.265 / HEVC (smaller)</option></select></label>

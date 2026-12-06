@@ -336,6 +336,7 @@ class Settings:
     stab_border: str = "zoom"       # zoom | adaptive | keep
     stab_max_crop: float = 12.0     # % (limits shift/rotation so the zoom stays bounded)
     stab_tripod: bool = False
+    stab_engine: str = "gpu"        # gpu (fast: OpenCV analysis + GPU warp) | vidstab (classic, CPU)
     codec: str = "h264"             # h264 | hevc
     quality: str = "high"
     encoder: str = "auto"           # auto | gpu | cpu
@@ -374,6 +375,7 @@ class Settings:
                               ("scene_sensitivity", ("low", "normal", "high")),
                               ("denoise", ("off", "light", "medium", "strong")),
                               ("stab_border", ("zoom", "adaptive", "keep")),
+                              ("stab_engine", ("gpu", "vidstab")),
                               ("codec", ("h264", "hevc")), ("quality", tuple(QUALITY)),
                               ("encoder", ("auto", "gpu", "cpu")), ("audio", ("keep", "tape", "mute")),
                               ("hdr", ("keep", "sdr")), ("rife_scale", ("auto", "1.0", "0.5", "0.25")),
@@ -498,7 +500,7 @@ def make_plan(meta: dict, s: Settings, caps: Optional[dict] = None) -> dict:
         "codec": codec, "gpu_encoder": use_gpu_enc,
         "encoder": (f"{codec}_nvenc" if use_gpu_enc else ("libx264" if codec == "h264" else "libx265")),
         "audio": bool(meta.get("has_audio")) and s.audio != "mute",
-        "stabilization": s.stabilization, "warnings": warnings,
+        "stabilization": s.stabilization, "stab_engine": s.stab_engine, "warnings": warnings,
     }
 
 
@@ -693,7 +695,14 @@ def stab_detect(src, meta, plan, s, preset, trf, ctx: JobContext, log_path, hw):
            "-t", f"{dur:.6f}", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
            "-vf", ",".join(vf), "-f", "null", "-"]
     ctx.log(f"Stabilisation analysis (vidstabdetect, preset={preset}, shakiness={sp['shakiness']})")
-    _ffmpeg_progress(cmd, ctx, plan["src_frames"], lambda f: ctx.update(progress=0.02 + 0.2 * f), log_path)
+    marks = {"next": 0.1}
+
+    def cb(f):
+        ctx.update(progress=0.02 + 0.2 * f)
+        if f >= marks["next"]:
+            ctx.log(f"Stabilisation analysis (vidstab, CPU) {int(f * 100)}%")
+            marks["next"] = (int(f * 10) + 1) / 10
+    _ffmpeg_progress(cmd, ctx, plan["src_frames"], cb, log_path)
     if not os.path.isfile(trf) or os.path.getsize(trf) == 0:
         raise StudioError("Stabilisation analysis produced no motion data")
 
@@ -705,6 +714,209 @@ def stab_transform_filter(s, preset, meta, trf) -> list:
          f"interpol=bicubic:tripod={sp['tripod']}")
     # vidstab's documentation recommends a light unsharp after the transform (interpolation softens)
     return [f, "unsharp=5:5:0.5:3:3:0.0"]
+
+
+# --------------------------------------------------------------------------------------
+# Fast stabiliser: motion analysis on small frames (OpenCV), warping on the GPU (PyTorch)
+# --------------------------------------------------------------------------------------
+STAB_SIGMA_S = {"light": 0.25, "medium": 0.6, "strong": 1.3}   # camera-path smoothing (Gaussian sigma, seconds)
+
+
+def _gauss_smooth(x: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian smoothing along axis 0 with edge padding (x: (N,) or (N,C))."""
+    if sigma <= 0 or len(x) < 3:
+        return x.copy()
+    r = int(min(len(x) - 1, max(1, round(3 * sigma))))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    x2 = x if x.ndim == 2 else x[:, None]
+    pad = np.pad(x2, ((r, r), (0, 0)), mode="edge")
+    out = np.stack([np.convolve(pad[:, i], k, mode="valid") for i in range(x2.shape[1])], 1)
+    return out if x.ndim == 2 else out[:, 0]
+
+
+def _running(x: np.ndarray, r: int, fn) -> np.ndarray:
+    """running min/max over a +-r window"""
+    if r <= 0:
+        return x.copy()
+    pad = np.pad(x, (r, r), mode="edge")
+    from numpy.lib.stride_tricks import sliding_window_view
+    return fn(sliding_window_view(pad, 2 * r + 1), axis=1)
+
+
+def fast_stab_analyze(src, meta, plan, ctx: JobContext, log_path, hw, aw=640) -> dict:
+    """Pass 1: per-frame camera motion (dx, dy, rotation) between consecutive frames, measured on a
+    small grey copy with corner tracking (Lucas-Kanade) + robust similarity fit (RANSAC)."""
+    import cv2
+    aw = min(aw, _even(meta["width"]))
+    ah = _even(meta["height"] * aw / meta["width"])
+    dur = plan["trim_end"] - plan["trim_start"]
+    vf = _base_filters(plan) + [f"scale={aw}:{ah}:flags=area", "format=gray"]
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", *hw, *_seek_args(plan, meta),
+           "-t", f"{dur:.6f}", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
+           "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    ctr = np.array([aw / 2.0, ah / 2.0], np.float32)
+    motions = [(0.0, 0.0, 0.0)]
+    fails = 0
+    prev = None
+    n = 0
+    total = max(1, plan["src_frames"])
+    t0 = last_ui = time.time()
+    next_log = 0.1
+    with open(log_path, "a") as lf:
+        p = ctx.register(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf, bufsize=aw * ah * 4))
+        while True:
+            if ctx.cancel_event.is_set():
+                p.kill()
+                break
+            buf = p.stdout.read(aw * ah)
+            if len(buf) < aw * ah:
+                break
+            g = np.frombuffer(buf, np.uint8).reshape(ah, aw)
+            n += 1
+            if prev is not None:
+                m = (0.0, 0.0, 0.0)
+                pts = cv2.goodFeaturesToTrack(prev, maxCorners=300, qualityLevel=0.01, minDistance=12, blockSize=5)
+                if pts is not None and len(pts) >= 12:
+                    nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, g, pts, None, winSize=(21, 21), maxLevel=3)
+                    ok = st.reshape(-1) == 1
+                    if ok.sum() >= 10:
+                        a = pts.reshape(-1, 2)[ok] - ctr
+                        b = nxt.reshape(-1, 2)[ok] - ctr
+                        M, inl = cv2.estimateAffinePartial2D(a, b, method=cv2.RANSAC, ransacReprojThreshold=1.5,
+                                                             maxIters=1000, confidence=0.995)
+                        if M is not None and inl is not None and inl.sum() >= 8:
+                            m = (float(M[0, 2]), float(M[1, 2]), float(math.atan2(M[1, 0], M[0, 0])))
+                if m == (0.0, 0.0, 0.0):
+                    fails += 1
+                motions.append(m)
+            prev = g
+            now = time.time()
+            if now - last_ui > 0.5:
+                last_ui = now
+                f = min(1.0, n / total)
+                rate = n / max(1e-6, now - t0)
+                ctx.update(progress=0.02 + 0.10 * f, stab_frame=n, stab_total=total, fps=round(rate, 1),
+                           eta=(total - n) / rate if rate > 0 else None, out_frame=None, out_total=None)
+                if f >= next_log:
+                    ctx.log(f"Stabilisation analysis {int(f * 100)}%: {n}/{total} frames, {rate:.0f} fps")
+                    next_log += 0.1
+        p.stdout.close()
+        p.wait()
+    ctx.check()
+    if p.returncode not in (0, None) or n < 2:
+        raise StudioError("Stabilisation analysis failed:\n" + _tail(log_path, 600))
+    el = time.time() - t0
+    ctx.log(f"Stabilisation analysis done: {n} frames in {el:.1f}s ({n / max(el, 1e-6):.0f} fps), "
+            f"{fails} frames without reliable motion (treated as still)")
+    return {"motions": np.array(motions, np.float64), "aw": aw, "ah": ah, "frames": n}
+
+
+def _required_zoom(cx, cy, ca, W, H):
+    """Smallest zoom z per frame so that the corrected frame (rotate ca, shift cx/cy, scale z, about the
+    centre) still covers the whole output frame (no empty borders)."""
+    corners = np.array([[-W / 2, -H / 2], [W / 2, -H / 2], [W / 2, H / 2], [-W / 2, H / 2]], np.float64)
+    c, s_ = np.cos(ca)[:, None], np.sin(ca)[:, None]
+    # source position of an output corner q:  R(-a) (q / z) - R(-a) t  ->  u * A - B  with u = 1/z
+    Ax = c * corners[None, :, 0] + s_ * corners[None, :, 1]
+    Ay = -s_ * corners[None, :, 0] + c * corners[None, :, 1]
+    Bx = (c[:, 0] * cx + s_[:, 0] * cy)[:, None]
+    By = (-s_[:, 0] * cx + c[:, 0] * cy)[:, None]
+    umax = np.full(len(cx), np.inf)
+    for A, B, half in ((Ax, Bx, W / 2), (Ay, By, H / 2)):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ub = np.where(A > 1e-9, (half + B) / A, np.where(A < -1e-9, (B - half) / A, np.inf))
+        umax = np.minimum(umax, ub.min(1))
+    with np.errstate(divide="ignore"):
+        z = np.where(umax > 1e-6, 1.0 / umax, np.inf)
+    return np.maximum(z, 1.0)
+
+
+def fast_stab_plan(an: dict, s: Settings, preset: str, fps: float) -> dict:
+    """Smooth the camera path and turn it into per-frame corrections + zoom, with exact border control."""
+    mot = an["motions"]
+    W, H = float(an["aw"]), float(an["ah"])
+    traj = np.cumsum(mot, axis=0)
+    if s.stab_tripod:
+        target = np.repeat(traj[:1], len(traj), axis=0)
+    else:
+        target = _gauss_smooth(traj, STAB_SIGMA_S[preset] * fps)
+    corr = target - traj                                   # (N, 3): dx, dy, da
+    zcap = 1.0 / max(0.5, 1.0 - s.stab_max_crop / 100.0)   # e.g. 12 % crop -> zoom 1.136
+    mode = s.stab_border
+    need = _required_zoom(corr[:, 0], corr[:, 1], corr[:, 2], W, H)
+    # frames needing more zoom than allowed: scale their correction down (bisection), then smooth the
+    # scale factors (running min first, so smoothing never exceeds the allowed correction)
+    f = np.ones(len(corr))
+    if mode != "keep":
+        bad = need > zcap
+        if bad.any():
+            lo, hi = np.zeros(bad.sum()), np.ones(bad.sum())
+            cb = corr[bad]
+            for _ in range(25):
+                mid = (lo + hi) / 2
+                zz = _required_zoom(cb[:, 0] * mid, cb[:, 1] * mid, cb[:, 2] * mid, W, H)
+                ok = zz <= zcap
+                lo = np.where(ok, mid, lo)
+                hi = np.where(ok, hi, mid)
+            f[bad] = lo
+            r = max(1, int(round(0.25 * fps)))
+            f = _running(f, r, np.min)
+            k = np.ones(2 * r + 1) / (2 * r + 1)
+            f = np.convolve(np.pad(f, (r, r), mode="edge"), k, mode="valid")
+    corr = corr * f[:, None]
+    need = _required_zoom(corr[:, 0], corr[:, 1], corr[:, 2], W, H)
+    if mode == "zoom":
+        zoom = np.full(len(corr), min(zcap, float(need.max())))
+    elif mode == "adaptive":
+        r = max(1, int(round(0.5 * fps)))
+        zoom = _running(np.minimum(need, zcap), r, np.max)
+        k = np.ones(2 * r + 1) / (2 * r + 1)
+        zoom = np.maximum(np.convolve(np.pad(zoom, (r, r), mode="edge"), k, mode="valid"), np.minimum(need, zcap))
+    else:
+        zoom = np.ones(len(corr))
+    residual = float(np.sqrt(((traj[:, :2] + corr[:, :2] - _gauss_smooth(traj[:, :2] + corr[:, :2],
+                                                                         0.5 * fps)) ** 2).sum(1).mean()))
+    jitter_in = float(np.sqrt(((traj[:, :2] - _gauss_smooth(traj[:, :2], 0.5 * fps)) ** 2).sum(1).mean()))
+    return {"corr": corr, "zoom": zoom, "W": W, "H": H, "limited": int((f < 0.999).sum()),
+            "zoom_pct": round((float(zoom.max()) - 1) * 100, 1), "jitter_in_pct": round(100 * jitter_in / W, 3),
+            "jitter_out_pct": round(100 * residual / W, 3), "mode": mode}
+
+
+def fast_stab_jitter_pct(an: dict, fps: float) -> float:
+    traj = np.cumsum(an["motions"], axis=0)[:, :2]
+    return float(100 * np.sqrt(((traj - _gauss_smooth(traj, 0.5 * fps)) ** 2).sum(1).mean()) / an["aw"])
+
+
+class GpuStabiliser:
+    """Applies the per-frame correction with one affine warp per frame on the GPU."""
+
+    def __init__(self, sp: dict, frame_w: int, frame_h: int, device):
+        torch = _T()
+        sx, sy = frame_w / sp["W"], frame_h / sp["H"]
+        corr = sp["corr"].copy()
+        corr[:, 0] *= sx
+        corr[:, 1] *= sy
+        self.W, self.H = frame_w, frame_h
+        c, s_ = np.cos(corr[:, 2]), np.sin(corr[:, 2])
+        z = sp["zoom"]
+        tx, ty = corr[:, 0], corr[:, 1]
+        th = np.zeros((len(corr), 2, 3), np.float32)
+        th[:, 0, 0] = c / z
+        th[:, 0, 1] = s_ / z * frame_h / frame_w
+        th[:, 0, 2] = -(c * tx + s_ * ty) * 2 / frame_w
+        th[:, 1, 0] = -s_ / z * frame_w / frame_h
+        th[:, 1, 1] = c / z
+        th[:, 1, 2] = -(-s_ * tx + c * ty) * 2 / frame_h
+        self.theta = torch.from_numpy(th).to(device)
+        self.pad = "reflection" if sp["mode"] == "keep" else "border"
+
+    def __call__(self, t, k: int):
+        torch = _T()
+        F = torch.nn.functional
+        k = min(k, len(self.theta) - 1)
+        grid = F.affine_grid(self.theta[k:k + 1], list(t.shape), align_corners=False)
+        return F.grid_sample(t, grid, mode="bicubic", padding_mode=self.pad, align_corners=False).clamp_(0, 1)
 
 
 # --------------------------------------------------------------------------------------
@@ -1317,8 +1529,26 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
 
         # ---------------- stabilisation
         stab_filters = []
+        fast_stab = None
         preset = s.stabilization
-        if preset != "off":
+        if preset != "off" and s.stab_engine == "gpu":
+            ctx.update(stage="Stabilisation analysis", progress=0.02)
+            ctx.log(f"Stabilisation (fast): motion analysis on {min(640, meta['width'])}px frames, "
+                    f"correction warped on the {'GPU' if gi['cuda'] else 'CPU'} (image-based, not AI)")
+            an = fast_stab_analyze(src, meta, plan, ctx, log_path, hw)
+            if preset == "auto":
+                jp = fast_stab_jitter_pct(an, plan["src_fps"])
+                preset = "off" if jp < 0.12 else "light" if jp < 0.45 else "medium" if jp < 1.2 else "strong"
+                ctx.log(f"Auto stabilisation: jitter {jp:.3f}% of width -> '{preset}'")
+                if preset == "off":
+                    ctx.log("Footage is already steady: stabilisation skipped")
+            if preset != "off":
+                fast_stab = fast_stab_plan(an, s, preset, plan["src_fps"])
+                ctx.log(f"Stabilisation plan ({preset}{', tripod' if s.stab_tripod else ''}): jitter "
+                        f"{fast_stab['jitter_in_pct']}% -> {fast_stab['jitter_out_pct']}% of width, zoom "
+                        f"+{fast_stab['zoom_pct']}% ({fast_stab['mode']}), {fast_stab['limited']} frames limited "
+                        f"by the max-crop setting")
+        elif preset != "off":
             if not caps["vidstab"]:
                 raise StudioError("This ffmpeg build has no vidstab support (re-run the setup cell)")
             if preset == "auto":
@@ -1336,7 +1566,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
         ctx.check()
 
         # ---------------- decoder
-        p0 = 0.22 if stab_filters else 0.03
+        p0 = 0.22 if stab_filters else (0.12 if fast_stab else 0.03)
         work_w, work_h = plan["work_width"], plan["work_height"]
         in_w, in_h = _even(meta["width"]), _even(meta["height"])
         dec_w, dec_h = (work_w, work_h) if plan["downscale"] else (in_w, in_h)
@@ -1360,6 +1590,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                    *_seek_args(plan, meta), "-t", f"{dur:.6f}", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
                    "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", pix, "-"]
         reader = FrameReader(dec_cmd, dec_w, dec_h, plan["high_bit"], prof["queue"], log_path, ctx)
+        stabiliser = GpuStabiliser(fast_stab, dec_w, dec_h, device) if fast_stab else None
 
         # ---------------- models
         temporal = plan["temporal"]
@@ -1421,6 +1652,8 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
             ctx.check()
             k = state["loaded"] + 1
             t = _to_tensor(arr, device, plan["high_bit"])
+            if stabiliser is not None:
+                t = stabiliser(t, k)
             if ups is not None and plan["upscale_first"]:
                 t = ups(t, plan["height"], plan["width"], s.ai_detail)
             cache[k] = t
@@ -1460,6 +1693,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
         ctx.update(stage="Processing frames", progress=p0)
         t_loop = time.time()
         last_ui = 0.0
+        next_log = 0.1
         out_i = 0
         m_est = plan["out_frames"]
 
@@ -1559,6 +1793,10 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                     mem = round(torch.cuda.memory_allocated() / 1024 ** 3, 2)
                 ctx.update(progress=p0 + (0.95 - p0) * min(1.0, frac_done), out_frame=out_i, out_total=m_est,
                            fps=round(rate, 2), eta=eta, vram_gb=mem, ai_frames=stats["ai"])
+                if frac_done >= next_log:
+                    ctx.log(f"Processing {int(frac_done * 100)}%: frame {out_i}/{m_est}, {rate:.1f} fps, "
+                            f"ETA {int(eta or 0) // 60}m {int(eta or 0) % 60}s")
+                    next_log = (int(frac_done * 10) + 1) / 10
         if pending:
             flush()
         ctx.update(out_frame=out_i, out_total=out_i, ai_frames=stats["ai"], eta=0)

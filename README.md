@@ -3,7 +3,7 @@
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/erentere7867/colab-video-studio/blob/main/Cloud_Video_Studio.ipynb)
 
 A browser-controlled video enhancement studio that runs on a Colab GPU (L4 / A100):
-**AI frame interpolation (RIFE)**, **correct speed-up/slow-down with smooth motion**, **stabilisation (vidstab)**,
+**AI frame interpolation (RIFE)**, **correct speed-up/slow-down with smooth motion**, **fast GPU stabilisation**,
 **AI upscaling/denoise (Real-ESRGAN)**, published through a password-protected **Cloudflare Quick Tunnel**.
 
 ### Repository layout
@@ -30,7 +30,8 @@ Edit the `.py`/`static` files, then run `python build_notebook.py` to rebuild th
 4. **Runtime → Run all.** Allow Google Drive access if asked (you can turn Drive off in step 1).
 5. Step 10 prints a link like `https://xxxx-xxxx.trycloudflare.com` plus the **username and password**. Open it on your phone or PC.
 6. Upload a video → pick speed / fps / resolution / stabilisation → **Start processing** → **Download**.
-7. When finished, run **step 12** (stops the tunnel; the link dies immediately).
+7. When finished, tick **STOP_STUDIO** in **step 12** and run it (stops the tunnel; the link dies immediately).
+   "Run all" never stops the app: step 12 does nothing unless the box is ticked.
 
 The first run takes about 2–4 minutes (model downloads plus a 1–3 minute self-test). Keep the Colab tab open while you use the studio, because Colab
 disconnects idle runtimes.
@@ -44,7 +45,7 @@ disconnects idle runtimes.
 | **Playback speed** | 0.25× … 8× or custom (0.1–16). Audio is tempo-matched (pitch kept) or tape-style, or removed. |
 | **Output frame rate** | Source, 24 … 240 or custom (e.g. 59.94). |
 | **Resolution** | Original, 720p, 1080p, 1440p, 4K (short side, so portrait videos work). Upscaling uses Real-ESRGAN (AI) or Lanczos. |
-| **Stabilisation** | Off / Light / Medium / Strong / **Auto** (measures the shake first and picks a level or skips it). |
+| **Stabilisation** | Off / Light / Medium / Strong / **Auto** (measures the shake first and picks a level or skips it). Engine (Advanced): **Fast (GPU warp)**, the default, or Classic vidstab (CPU, slow). |
 | **AI frame interpolation** | RIFE 4.25 (default) or 4.26. Off = frames are repeated (labelled in the log). |
 | **AI upscaling** | General v3 (natural, fast, with **AI denoise** slider), x4plus (strong, slow), x2plus, AnimeVideo v3. **AI detail** blends the AI result with a plain resize to avoid an over-processed look. |
 | **Denoise / Sharpen** | Conventional `hqdn3d` / `unsharp` (labelled *conventional*). |
@@ -89,8 +90,10 @@ Audio uses `atempo` (pitch-preserving) and is aligned to the first video frame w
 
 ### Pipeline order (and why)
 1. Inspect (ffprobe: fps, VFR, rotation, HDR, audio, gyro streams)
-2. **Stabilise** first (vidstab two-pass; the transform runs inside the decoder, so nothing is re-encoded): motion analysis works best on
-   the original frames, and interpolating already-stabilised frames gives cleaner motion.
+2. **Stabilise** first: motion analysis works best on the original frames, and interpolating already-stabilised frames gives cleaner motion.
+   Fast engine: pass 1 tracks corners on 640 px grey frames (Lucas-Kanade + RANSAC similarity fit) and smooths the camera path
+   (Gaussian; tripod = lock). The zoom needed to keep borders out of view is computed exactly per frame, and corrections larger than
+   the max-crop setting are scaled back. Pass 2 applies one affine warp per frame **on the GPU**. Nothing is re-encoded in between.
 3. Conventional denoise (optional), before interpolation, because noise disturbs optical flow.
 4. **Speed + frame-rate resampling** (RIFE / real frames / blend) in one pass.
 5. **AI upscale**: automatically placed *before* interpolation when that means fewer Real-ESRGAN runs (e.g. 30→120 fps), otherwise after.
@@ -110,8 +113,10 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
   vs-rife GitHub release with SHA-256 checks, with a Hugging Face mirror as fallback.
 * **Upscaling: Real-ESRGAN through `spandrel`** rather than the `realesrgan` pip package, whose `basicsr` dependency breaks with current
   torchvision. Weights come from the official Real-ESRGAN releases. The AI denoise slider uses the official General-v3 / wdn network blend.
-* **Stabilisation: libvidstab** (two-pass, smoothing, zoom to hide borders, max-crop limit, tripod mode) is **image-based, not AI**, and
-  the UI labels it so. **Gyroflow** gives better results for cameras that record gyro data (GoPro, Sony, DJI, Insta360) and has a CLI, but it
+* **Stabilisation: own fast engine (default) + libvidstab (classic).** Both are **image-based, not AI**, and the UI labels them so.
+  vidstab's analysis is single-pass CPU work at full resolution, measured at 18 fps on 1080p (≈25 min for an 8-min 60 fps clip). The fast
+  engine measures motion on small frames (157 fps on the same CPU, 8.8× faster) and warps on the GPU, with the same or better jitter
+  reduction in the tests. **Gyroflow** gives better results for cameras that record gyro data (GoPro, Sony, DJI, Insta360) and has a CLI, but it
   needs camera-specific lens profiles and sync. It is a desktop/GPU app that could not be tested here, so it is **not bundled**. The studio
   detects gyro streams and tells you. Recommended workflow for such footage: stabilise in Gyroflow → upload → interpolate with
   stabilisation *Off*. OpenCV's videostab module is not in standard OpenCV builds. Neural stabilisers (DIFRINT, DUT etc.) are research code
@@ -151,6 +156,8 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 | Encoding slow on A100 | A100 has no hardware encoder. Choose quality "Balanced", or use an L4 for 4K/high-fps output. |
 | Wobbly edges / warping in fast motion | Normal RIFE limits at very high multipliers. Use a lower target fps or enable scene-cut "High sensitivity". |
 | Stabilisation crops too much | Advanced → Max crop lower (e.g. 6%), or "Adaptive zoom", or Light. |
+| Stabilisation analysis slow | Make sure Advanced → Stabiliser engine is **Fast (GPU warp)**. Classic vidstab is CPU-only and much slower. |
+| Link shows Cloudflare **error 1033** | The tunnel isn't running (runtime stopped, step 10 re-run, which gives a new link, or step 12 ticked). Run step 10 again and use the new link. |
 | Self-test failure | Read the failing check's detail line. Run step 11 and look at the logs. The `TEST_RESULTS.md` tolerances explain each check. |
 | Anything else | Step 11 (diagnostics) prints process state, health checks, disk usage and log tails. |
 
@@ -172,7 +179,8 @@ the build environment had no GPU and no access to trycloudflare.com).
 ## 8. Limitations
 
 * Hardware not verified by me: L4/A100 speed, FP16 CUDA behaviour and NVENC were **not** tested (CPU only). Step 9 checks them on your runtime.
-* Stabilisation is conventional (vidstab), not AI. Gyroflow is not integrated (see §4).
+* Stabilisation is image-based (fast engine or vidstab), not AI. It does not fix rolling-shutter "jello" or motion blur inside frames.
+  Gyroflow is not integrated (see §4).
 * No deblur model. Real-ESRGAN can over-smooth fine textures; lower **AI detail** / **AI denoise** if faces or foliage look painted.
 * RIFE artifacts are possible with very fast motion, thin repeating structures, or extreme multipliers (>8 AI frames per real frame).
 * Source frames that are duplicates (e.g. 24 fps content in a 30 fps file) are interpolated as-is, so stutter there is preserved.

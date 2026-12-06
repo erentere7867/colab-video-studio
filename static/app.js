@@ -9,7 +9,7 @@ const DEFAULTS = {
   speed: 1, fps: "60", resolution: "original", stabilization: "off", interpolation: true, rife_model: "4.25",
   rife_scale: "auto", scene_detect: true, scene_sensitivity: "normal", motion_blur: true, shutter: 0.5,
   upscale_ai: true, upscale_model: "general", ai_detail: 0.8, ai_denoise: 0.5, denoise: "off", sharpen: 0,
-  stab_border: "zoom", stab_max_crop: 12, stab_tripod: false, codec: "h264", quality: "high", encoder: "auto",
+  stab_border: "zoom", stab_max_crop: 12, stab_tripod: false, stab_engine: "gpu", codec: "h264", quality: "high", encoder: "auto",
   audio: "keep", hdr: "keep", trim_start: 0, trim_end: 0, output_name: "", save_to_drive: false,
 };
 const S = { status: null, media: [], sel: null, job: null, jobLogN: 0, upload: null, planTimer: null, lastPlan: null };
@@ -98,7 +98,7 @@ function getSettings() {
     upscale_ai: $("#optUpAI").checked, upscale_model: $("#optUpModel").value || "general",
     ai_detail: parseFloat($("#optDetail").value), ai_denoise: parseFloat($("#optAiDn").value),
     denoise: $("#optDenoise").value, sharpen: parseFloat($("#optSharpen").value),
-    stab_border: $("#optBorder").value, stab_max_crop: parseFloat($("#optCrop").value), stab_tripod: $("#optTripod").value === "1",
+    stab_border: $("#optBorder").value, stab_max_crop: parseFloat($("#optCrop").value), stab_tripod: $("#optTripod").value === "1", stab_engine: $("#optStabEngine").value,
     codec: $("#optCodec").value, quality: $("#optQuality").value, encoder: $("#optEncoder").value,
     audio: $("#optAudio").value, hdr: $("#optHdr").value,
     trim_start: parseFloat($("#optTrimS").value) || 0, trim_end: parseFloat($("#optTrimE").value) || 0,
@@ -118,7 +118,7 @@ function applySettings(s) {
   $("#optBlur").value = s.motion_blur ? "on" : "off"; $("#optShutter").value = s.shutter;
   $("#optUpAI").checked = !!s.upscale_ai; if ($("#optUpModel").options.length) $("#optUpModel").value = s.upscale_model;
   $("#optDetail").value = s.ai_detail; $("#optAiDn").value = s.ai_denoise; $("#optDenoise").value = s.denoise; $("#optSharpen").value = s.sharpen;
-  $("#optBorder").value = s.stab_border; $("#optCrop").value = s.stab_max_crop; $("#optTripod").value = s.stab_tripod ? "1" : "0";
+  $("#optBorder").value = s.stab_border; $("#optCrop").value = s.stab_max_crop; $("#optTripod").value = s.stab_tripod ? "1" : "0"; $("#optStabEngine").value = s.stab_engine || "gpu";
   $("#optCodec").value = s.codec; $("#optQuality").value = s.quality; $("#optEncoder").value = s.encoder;
   $("#optAudio").value = s.audio; $("#optHdr").value = s.hdr; $("#optTrimS").value = s.trim_start; $("#optTrimE").value = s.trim_end;
   $("#optName").value = s.output_name || ""; $("#optDriveSave").checked = !!s.save_to_drive;
@@ -180,7 +180,7 @@ function renderPlan(p, m) {
     nearest: `in-between frames are <em>repeated</em> (AI interpolation off)`,
   }[p.temporal];
   const parts = [`Speed <em>${+p.speed}×</em>: ${how}.`];
-  if (p.stabilization !== "off") parts.push(`Stabilisation <em>${p.stabilization}</em> (vidstab).`);
+  if (p.stabilization !== "off") parts.push(`Stabilisation <em>${p.stabilization}</em> (${p.stab_engine === "vidstab" ? "classic vidstab, CPU" : "fast, GPU warp"}).`);
   if (p.upscale) parts.push(p.ai_upscale ? `Upscale with <em>Real-ESRGAN</em> ${p.upscale_first ? "before" : "after"} interpolation.` : "Upscale with Lanczos (conventional).");
   if (p.downscale) parts.push("Downscale with Lanczos.");
   parts.push(`Encode <em>${esc(p.encoder)}</em>${p.high_bit ? " 10-bit" : ""}${p.hdr ? " HDR" : ""}, audio ${p.audio ? "tempo-matched" : "none"}.`);
@@ -383,7 +383,7 @@ function renderJob(j) {
   const st = j.stats || {};
   $("#pStats").innerHTML = run || j.status === "done" ? [
     `<span><b>${j.status === "done" ? 100 : pct}%</b></span>`,
-    st.out_total ? `<span>frame <b>${st.out_frame || 0}</b>/${st.out_total}</span>` : "",
+    st.out_total ? `<span>frame <b>${st.out_frame || 0}</b>/${st.out_total}</span>` : st.stab_total ? `<span>analysed <b>${st.stab_frame || 0}</b>/${st.stab_total}</span>` : "",
     st.fps != null ? `<span><b>${st.fps}</b> fps</span>` : "",
     run && st.eta != null ? `<span>ETA <b>${fmtEta(st.eta)}</b></span>` : "",
     st.vram_gb != null ? `<span>VRAM <b>${st.vram_gb} GB</b></span>` : "",
