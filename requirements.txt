@@ -7,6 +7,13 @@ requests
 faster-whisper>=1.1       # captions (Whisper large-v3-turbo, word timestamps)
 auto-editor               # smart speed (audio/motion levels)
 transformers>=4.57        # SAM 2.1 video tracking (Sam2VideoModel)
+timm>=1.0.17              # SAM 3.1 (Meta sam3 package) dependencies:
+ftfy
+regex
+iopath>=0.1.10
+einops
+pycocotools
+# sam3 @ git+https://github.com/facebookresearch/sam3.git@31cb7e624e4fe95301b1be1d4e809111593d2e45  (install with --no-deps)
 aiohttp                   # ComfyUI login proxy
 huggingface_hub
 psutil

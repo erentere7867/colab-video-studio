@@ -9,8 +9,8 @@ Test clips are small (mostly 320×180) so the CPU can run the **real** pipeline 
 | Suite | Result |
 |---|---|
 | Engine end-to-end (`tests/run_tests.py`, all cases) | **45 / 45 passed** (v3: fast stabiliser + 3 smart-speed cases) |
-| Captions + tracking (`tests/test_tools.py`, synthetic subject, stand-in models) | **24 / 24 passed** |
-| Server / API / security + tool flows (`tests/test_server.py`) | **45 / 45 passed** |
+| Captions + tracking (`tests/test_tools.py`, synthetic subjects, stand-in models) | **31 / 31 passed** (v3.1: + SAM 3.1 chunking / text-prompt cases) |
+| Server / API / security + tool flows (`tests/test_server.py`) | **48 / 48 passed** |
 | ComfyUI login proxy against a **real ComfyUI 0.47** (CPU) + the pinned MiniMax-H3 Turbo nodes | **12 / 12 passed** (every node of the Turbo example workflow is registered) |
 | Browser end-to-end (headless Chrome: login → chunked upload → settings → job → validation → download) | **passed**, no console errors |
 | UI screenshots desktop 1440 px + phone 390 px, strict CSP | **checked**, layout bugs found and fixed |
@@ -97,6 +97,11 @@ own motion on low-texture frames, ~100 ms drift from ramps that overlapped speec
 * Tracking: a red box moving over a grey texture; a colour tracker stands in for SAM 2.1. Checks **follow** (subject stays centred in a
   9:16 crop), **lock** (subject position steady, no borders), **blur / pixelate subject**, **blur background**, **label** follows the box.
 * SAM 2.1 streaming API with random weights: masks produced frame by frame and **memory stays bounded** (old frames pruned).
+* SAM 3.1 integration, using `FakeSam31`, a stand-in with the official predictor-model API (`init_state` / `add_prompt` /
+  `propagate_in_video`, same output keys, object ids that change per session): tap mode over 10 chunks of 13 frames covers every frame
+  with exact centres and **every chunk boundary is re-prompted on the subject**; start frame + stride respected; text mode with two
+  objects keeps the **main object across 12 chunks** although ids change, and the blur mask covers **both** matches; text prompts are
+  refused without SAM 3.1; re-prompt points always fall inside the mask.
 * `--real` (run by the notebook self-test on Colab): real SAM 2.1 IoU on the moving box and a real Whisper load.
 
 ## Server / security cases (45)
@@ -119,7 +124,10 @@ SRT/ASS download, ComfyUI output import with `../` traversal blocked, Generate l
 * **Google Drive mount** (`google.colab` is not available outside Colab). Drive logic was tested with a local folder.
 * **Colab's own FFmpeg build** (Ubuntu 22.04 ships 4.4.x). The notebook checks it for vidstab/x264/x265/NVENC and downloads a static build if anything is missing.
   The static-build download path was not executed here.
-* **Real AI models for the new tools:** SAM 2.1 tracking quality/speed and Whisper large-v3-turbo transcription (Hugging Face blocked here).
-  Step 10 runs both on your runtime.
+* **SAM 3.1 itself:** installing and running Meta's `sam3` package was not permitted in the build sandbox (and it needs CUDA and gated
+  weights), so the integration was written against the pinned source (commit 31cb7e6) and exercised only through the stand-in. Step 10
+  runs the real SAM 3.1 with a tap and with the text "red square".
+* **Real AI models for the other tools:** SAM 2.1 tracking quality/speed and Whisper large-v3-turbo transcription (Hugging Face blocked
+  here). Step 10 runs both on your runtime.
 * **MiniMax-H3 video generation:** the ~55 GB model download, RAM/VRAM fit on an A100, and generation speed/quality. Only the ComfyUI
   install, node registration and the login proxy were verified.

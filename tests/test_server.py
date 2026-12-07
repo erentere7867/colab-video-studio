@@ -173,15 +173,26 @@ if os.path.isfile(SUBJ):
     r = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "points": []}, headers=H)
     check("track without a tap rejected", r.status_code == 400, r.json().get("error") or r.json().get("detail"))
     j = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "time": 0, "points": [[0.5, 0.5, 1]],
-               "effect": "follow", "aspect": "9:16"}, headers=H).json()
+               "effect": "follow", "aspect": "9:16", "model": "base"}, headers=H).json()
     jj = wait(j["id"])
     check("track job (follow 9:16)", jj["status"] == "done" and jj["plan"]["height"] > jj["plan"]["width"],
           jj.get("error") or f"{jj['plan']['width']}x{jj['plan']['height']}")
     j2 = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "time": 0, "points": [[0.5, 0.5, 1]],
-                "effect": "label", "text": "Ali"}, headers=H).json()
+                "effect": "label", "text": "Ali", "model": "base"}, headers=H).json()
     jj2 = wait(j2["id"])
     logs = s.get(BASE + f"/api/jobs/{j2['id']}?since=0").json()["logs"]
     check("second effect re-uses the tracking", jj2["status"] == "done" and any("Re-using" in l for l in logs))
+    st_ = s.get(BASE + "/api/status").json()
+    check("status lists SAM 3.1 as default tracker", "sam3.1" in st_["sam_models"] and st_.get("sam_default") == "sam3.1"
+          and st_["tools"].get("sam31") == "ready", str(st_.get("sam_default")))
+    r = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "prompt": "red box", "model": "base"}, headers=H)
+    check("text prompt with SAM 2.1 rejected", r.status_code == 400, r.json().get("error"))
+    j3 = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "time": 0, "prompt": "red box\u0000",
+                "effect": "blur", "blur_style": "pixelate"}, headers=H).json()
+    jj3 = wait(j3["id"])
+    logs3 = s.get(BASE + f"/api/jobs/{j3['id']}?since=0").json()["logs"]
+    check("SAM 3.1 text-prompt track job (blur)", jj3["status"] == "done" and any("fake SAM 3.1" in l for l in logs3),
+          jj3.get("error") or "done")
     tm = s.post(BASE + f"/api/jobs/{j['id']}/to_media", headers=H).json()
     check("use result as source", tm.get("source") == "result", tm.get("name"))
     tj = s.post(BASE + "/api/tools/transcribe", json={"media_id": sj["id"], "model": "large-v3-turbo"}, headers=H).json()

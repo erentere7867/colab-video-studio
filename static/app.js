@@ -388,7 +388,14 @@ function fillToolSelects(st) {
   const cm = $("#capModel");
   if (!cm.options.length && st.asr_models) for (const [k, v] of Object.entries(st.asr_models)) cm.add(new Option(v, k));
   const tm = $("#trkModel");
-  if (!tm.options.length && st.sam_models) for (const [k, v] of Object.entries(st.sam_models)) tm.add(new Option(v, k, false, k === "base"));
+  if (!tm.options.length && st.sam_models) for (const [k, v] of Object.entries(st.sam_models)) tm.add(new Option(v, k, false, k === (st.sam_default || "base")));
+  const note = $("#trkSamNote"), s31 = st.tools && st.tools.sam31;
+  if (note && s31 && s31 !== "ready") {
+    note.textContent = { "no-gpu": "SAM 3.1 needs a GPU runtime: SAM 2.1 will be used.",
+      "not-installed": "SAM 3.1 is not installed (re-run step 3): SAM 2.1 will be used.",
+      "no-access": "SAM 3.1 needs your Hugging Face token (Colab secret HF_TOKEN) with access to facebook/sam3.1: SAM 2.1 will be used for taps; describing needs SAM 3.1." }[s31] || "";
+    note.classList.toggle("hidden", !note.textContent);
+  }
   if (!$("#capStyles").children.length && st.caption_styles) {
     $("#capStyles").innerHTML = Object.entries(st.caption_styles).map(([k, v]) =>
       `<div class="style-card ${k === S.capStyle ? "on" : ""}" data-style="${k}">${k === "impact" || k === "hormozi" ? "THE <span class=hl>BEST</span>" : k === "minimal" ? "The best day" : "the <span class=hl>best</span> day"}<small>${esc(v)}</small></div>`).join("");
@@ -498,10 +505,12 @@ for (const [id, out, fmt] of [["#trkZoom", "#trkZoomOut", (v) => `${(+v).toFixed
   $(id).addEventListener("input", () => ($(out).textContent = fmt($(id).value)));
 $("#trkStart").addEventListener("click", async () => {
   const m = S.media.find((x) => x.id === S.sel); if (!m) return toast("Select a video first", true);
-  if (!S.points.some((p) => p[2])) return toast("Tap the subject on the frame first", true);
+  const prompt = $("#trkPrompt").value.trim();
+  if (!prompt && !S.points.some((p) => p[2])) return toast("Tap the subject on the frame, or describe it", true);
+  if (prompt && $("#trkModel").value !== "sam3.1") return toast("Describing the subject needs the SAM 3.1 tracker", true);
   if (S.trkEffect === "label" && !$("#trkText").value.trim()) return toast("Type the label text", true);
   try {
-    const j = await api("/api/tools/track", { method: "POST", body: { media_id: m.id, time: parseFloat($("#trkTime").value) || 0, points: S.points,
+    const j = await api("/api/tools/track", { method: "POST", body: { media_id: m.id, time: parseFloat($("#trkTime").value) || 0, points: prompt ? [] : S.points, prompt,
       effect: S.trkEffect, model: $("#trkModel").value, stride: parseInt($("#trkStride").value), aspect: $("#trkAspect").value,
       zoom: parseFloat($("#trkZoom").value), smooth: parseFloat($("#trkSmooth").value), max_crop: parseFloat($("#trkCrop").value),
       blur_target: $("#trkBlurTarget").value, blur_style: $("#trkBlurStyle").value, text: $("#trkText").value, color: $("#trkColor").value } });

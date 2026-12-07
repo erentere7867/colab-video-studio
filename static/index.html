@@ -197,10 +197,12 @@
 
         <!-- ================= Track ================= -->
         <div class="tool-pane hidden" data-tool="track">
-          <p class="fine top0">Tap the subject on a frame. <span class="tag ai">AI</span> SAM 2.1 follows it through the video.</p>
+          <p class="fine top0">Tap the subject on a frame, or describe it. <span class="tag ai">AI</span> SAM 3.1 follows it through the video.</p>
           <div class="pick" id="trkPick"><img id="trkImg" alt=""><div class="dots" id="trkDots"></div><div class="empty" id="trkEmpty">Select a video first</div></div>
           <div class="row mt8"><input type="range" id="trkTime" min="0" max="1" step="0.04" value="0" aria-label="Frame time"><span class="mono" id="trkTimeOut">0.0s</span></div>
           <div class="row fine"><span>Tap = subject · long-press / right-click = not subject</span><button class="link" id="trkClear" type="button">clear</button></div>
+          <label class="field mt8">…or describe it <span class="fine">(SAM 3.1; finds every match, e.g. all faces)</span><input type="text" id="trkPrompt" maxlength="80" placeholder="e.g. the dog, person in red, faces"></label>
+          <p class="fine hidden" id="trkSamNote"></p>
           <div class="card-h mt"><h2>Effect</h2></div>
           <div class="segmented" id="trkEffect">
             <button data-v="follow" class="on">Follow</button><button data-v="lock">Lock</button><button data-v="blur">Blur</button><button data-v="label">Label</button>

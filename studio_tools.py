@@ -3,7 +3,8 @@ Cloud Video Studio - tools: CapCut-style captions and subject tracking.
 
 Captions:  faster-whisper (Whisper large-v3-turbo by default) word timestamps -> word groups ->
            animated ASS subtitles (active-word highlight / karaoke fill) -> burned in with FFmpeg (libass).
-Tracking:  SAM 2.1 (Hugging Face transformers, streaming mode) follows a subject chosen by a tap;
+Tracking:  SAM 3.1 (Meta's official sam3 package, Object Multiplex) follows a subject chosen by a tap or
+           described in words ("the dog", "faces"); SAM 2.1 (transformers, streaming) is the ungated fallback;
            effects rendered on the GPU: follow (auto-reframe, e.g. 9:16), lock (subject stays still),
            blur (subject or background), label (text that moves with the subject).
 """
@@ -36,12 +37,17 @@ ASR_MODELS = {
     "large-v3": "Whisper large-v3 (most accurate, slower)",
     "medium": "Whisper medium (lighter)",
 }
-SAM2_MODELS = {
-    "base": ("facebook/sam2.1-hiera-base-plus", "SAM 2.1 Base+ (recommended)"),
+SAM31_REPO = "facebook/sam3.1"
+SAM31_FILE = "sam3.1_multiplex.pt"
+SAM31_COMMIT = "31cb7e624e4fe95301b1be1d4e809111593d2e45"   # github.com/facebookresearch/sam3 (pinned by the notebook)
+TRACK_MODELS = {
+    "sam3.1": (SAM31_REPO, "SAM 3.1 (best · tap or describe the subject)"),
+    "base": ("facebook/sam2.1-hiera-base-plus", "SAM 2.1 Base+ (no access needed)"),
     "large": ("facebook/sam2.1-hiera-large", "SAM 2.1 Large (best, slower)"),
     "small": ("facebook/sam2.1-hiera-small", "SAM 2.1 Small (fast)"),
     "tiny": ("facebook/sam2.1-hiera-tiny", "SAM 2.1 Tiny (fastest)"),
 }
+SAM2_MODELS = {k: v for k, v in TRACK_MODELS.items() if k != "sam3.1"}
 
 
 def font_path(name: str) -> str:
@@ -320,6 +326,117 @@ def burn_captions(src, meta, ass_text, out_path, work_dir, ctx: E.JobContext, qu
 _SAM: dict = {}
 
 
+def _free_trackers(keep=None):
+    for k in [k for k in _SAM if k != keep]:
+        del _SAM[k]
+    try:
+        import gc
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _hf_errors():
+    try:
+        from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+    except Exception:   # older huggingface_hub
+        from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+    return GatedRepoError, RepositoryNotFoundError
+
+
+SAM31_ACCESS_HELP = ("SAM 3.1 needs a Hugging Face token with access to facebook/sam3.1: request access on "
+                     "https://huggingface.co/facebook/sam3.1 , add the token as the Colab secret HF_TOKEN "
+                     "(key icon on the left, enable notebook access) and re-run steps 4 and 11.")
+
+
+def sam31_checkpoint(download=True):
+    """Local path of the SAM 3.1 checkpoint (downloads it if allowed). Raises StudioError with a clear reason."""
+    from huggingface_hub import hf_hub_download
+    Gated, NotFound = _hf_errors()
+    try:
+        return hf_hub_download(SAM31_REPO, SAM31_FILE, cache_dir=os.path.join(E.MODEL_DIR, "sam31"),
+                               local_files_only=not download)
+    except (Gated, NotFound):
+        raise StudioError(SAM31_ACCESS_HELP)
+    except Exception as e:
+        if "401" in str(e) or "403" in str(e) or "gated" in str(e).lower():
+            raise StudioError(SAM31_ACCESS_HELP)
+        raise StudioError(f"Could not download SAM 3.1 ({e.__class__.__name__}). Check the internet connection "
+                          "and Hugging Face status, then try again.")
+
+
+_S31 = {"t": 0.0, "v": None}
+
+
+def sam31_status() -> str:
+    """ready | no-gpu | not-installed | no-access (checkpoint not downloaded: token/access missing).
+    Cached for 20 s because the UI polls the status endpoint."""
+    if TEST_FAKE_MODELS:
+        return "ready"
+    if _S31["v"] is None or time.time() - _S31["t"] > 20:
+        _S31["v"], _S31["t"] = _sam31_status(), time.time()
+    return _S31["v"]
+
+
+def _sam31_status() -> str:
+    import importlib.util
+    try:
+        if not E.gpu_info().get("cuda"):
+            return "no-gpu"
+    except Exception:
+        return "no-gpu"
+    if importlib.util.find_spec("sam3") is None:
+        return "not-installed"
+    try:
+        sam31_checkpoint(download=False)
+        return "ready"
+    except Exception:
+        return "no-access"
+
+
+def get_sam31():
+    """Build the official SAM 3.1 multiplex video predictor (GPU only). The builder leaves two bf16 autocast
+    contexts open in the calling thread, so it runs in a short-lived helper thread; inference calls are wrapped
+    in their own autocast instead (so other tools in the worker thread are not affected)."""
+    if "sam3.1" in _SAM:
+        return _SAM["sam3.1"]
+    import importlib.util
+    import threading
+    import torch
+    if not torch.cuda.is_available():
+        raise StudioError("SAM 3.1 needs a GPU runtime.")
+    if importlib.util.find_spec("sam3") is None:
+        raise StudioError("SAM 3.1 is not installed. Re-run step 3 of the notebook.")
+    _free_trackers()
+    ckpt = sam31_checkpoint(download=True)
+    holder = {}
+
+    def build():
+        try:
+            import sam3.model_builder as mb
+            cap = torch.cuda.get_device_capability()
+            fa3 = cap[0] >= 9 and importlib.util.find_spec("flash_attn_interface") is not None
+            holder["p"] = mb.build_sam3_multiplex_video_predictor(
+                checkpoint_path=ckpt, use_fa3=fa3, use_rope_real=True, compile=False, warm_up=False,
+                async_loading_frames=False, max_num_objects=16, multiplex_count=16)
+        except BaseException as e:   # noqa: BLE001 - re-raised in the caller thread
+            holder["e"] = e
+
+    t = threading.Thread(target=build, name="sam31-build", daemon=True)
+    t.start()
+    t.join()
+    if "e" in holder:
+        e = holder["e"]
+        if isinstance(e, ImportError):
+            raise StudioError(f"SAM 3.1 could not be imported ({e}). Re-run step 3 of the notebook.")
+        raise StudioError(f"SAM 3.1 failed to load: {e.__class__.__name__}: {str(e)[:200]}")
+    _SAM["sam3.1"] = holder["p"].model
+    return _SAM["sam3.1"]
+
+
 def get_sam2(key: str):
     import torch
     from transformers import Sam2VideoModel, Sam2VideoProcessor
@@ -328,7 +445,7 @@ def get_sam2(key: str):
     device = "cuda" if gi["cuda"] else "cpu"
     dtype = torch.bfloat16 if (gi["cuda"] and gi.get("bf16")) else (torch.float16 if gi["cuda"] else torch.float32)
     if key not in _SAM:
-        _SAM.clear()
+        _free_trackers()
         cache = os.path.join(E.MODEL_DIR, "sam2")
         model = Sam2VideoModel.from_pretrained(repo, cache_dir=cache).to(device, dtype=dtype).eval()
         proc = Sam2VideoProcessor.from_pretrained(repo, cache_dir=cache)
@@ -383,10 +500,229 @@ class StreamingTracker:
                 del d[k]
 
 
+def _mask_points(mask: np.ndarray, n: int = 3):
+    """Up to n well-separated points deep inside a mask (relative coords), for re-prompting the tracker."""
+    import cv2
+    dt = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    h, w = mask.shape
+    pts = []
+    for _ in range(n):
+        y, x = np.unravel_index(int(np.argmax(dt)), dt.shape)
+        v = float(dt[y, x])
+        if v <= 0 or (pts and v < 2):
+            break
+        pts.append(((x + 0.5) / w, (y + 0.5) / h, 1))
+        cv2.circle(dt, (int(x), int(y)), max(3, int(v * 1.5)), 0, -1)
+    return pts
+
+
+class FakeSam31:
+    """Automated tests only: mimics the official SAM 3.1 predictor model API (init_state / add_prompt /
+    propagate_in_video / reset_state) on synthetic clips, segmenting pure-red blobs. Text prompts return every
+    red blob (with ids that change per session, like the real model); a point prompt follows the blob under it."""
+
+    def __init__(self):
+        self.sessions = 0
+        self.prompt_hits = []          # for each point prompt: did the first point land on the subject?
+
+    @staticmethod
+    def _blobs(f):
+        import cv2
+        f = f.astype(np.int16)
+        red = ((f[..., 0] > 170) & (f[..., 1] < 90) & (f[..., 2] < 90)).astype(np.uint8)
+        n, lab, stats, cent = cv2.connectedComponentsWithStats(red)
+        return [(lab == j, cent[j]) for j in range(1, n) if stats[j, 4] >= 12]
+
+    def init_state(self, resource_path, offload_video_to_cpu=False, async_loading_frames=False, **_):
+        self.sessions += 1
+        return {"frames": [np.asarray(im.convert("RGB")) for im in resource_path], "cached_frame_outputs": {},
+                "sid": self.sessions}
+
+    def add_prompt(self, st, frame_idx, text_str=None, points=None, point_labels=None, obj_id=None,
+                   rel_coordinates=True, output_prob_thresh=0.5, **_):
+        st["text"] = text_str
+        if points is not None:
+            h, w = st["frames"][0].shape[:2]
+            x, y = [float(v) for v in points[0]]
+            px, py = min(w - 1, int(x * w)), min(h - 1, int(y * h))
+            hit = None
+            for m, c in self._blobs(st["frames"][0]):
+                if m[py, px]:
+                    hit = c
+            self.prompt_hits.append(hit is not None)
+            st["c"] = hit if hit is not None else np.array([px, py], float)
+        return frame_idx, self._out(st, frame_idx)
+
+    def _out(self, st, i):
+        f = st["frames"][i]
+        h, w = f.shape[:2]
+        blobs = self._blobs(f)
+        ids, ms = [], []
+        if st.get("text"):
+            for j, (m, _) in enumerate(blobs):     # ids differ per session and are in reverse order
+                ids.append(1000 * st["sid"] + len(blobs) - j)
+                ms.append(m)
+        elif blobs:
+            d = [np.hypot(*(c - st["c"])) for _, c in blobs]
+            j = int(np.argmin(d))
+            if d[j] < 0.15 * max(h, w):
+                st["c"] = blobs[j][1]
+                ids, ms = [1], [blobs[j][0]]
+        return {"out_obj_ids": np.array(ids, np.int64),
+                "out_binary_masks": np.stack(ms) if ms else np.zeros((0, h, w), bool)}
+
+    def propagate_in_video(self, st, start_frame_idx=0, max_frame_num_to_track=None, reverse=False, **_):
+        for i in range(start_frame_idx or 0, len(st["frames"])):
+            st["cached_frame_outputs"][i] = True
+            yield i, self._out(st, i)
+
+    def reset_state(self, st):
+        st.clear()
+
+
+class Sam31ChunkTracker:
+    """Runs SAM 3.1 (official predictor) over the video in chunks: a SAM 3.1 session keeps every frame of the
+    session on the GPU (1008x1008 fp16, ~6 MB/frame), so long videos are split. Consecutive chunks share one
+    frame. A tapped object is re-prompted on that frame with points taken from its last mask; for a text prompt
+    the objects are re-detected and the main object is matched to the previous one by overlap.
+    Each result is (frame_index, union_mask, main_mask) with masks as bool arrays (or None)."""
+
+    def __init__(self, model, points=None, text=None, chunk=None, fps=30.0, progress=None, cancel=None, log=None):
+        self.m, self.points, self.text = model, points, (text or None)
+        self.chunk = chunk or self.auto_chunk()
+        self.buf = []
+        self.first = True
+        self.primary = None
+        self.prev_main = None        # main object's last mask (bool HxW)
+        self.lost = 0
+        self.lost_limit = max(3, int(round(fps)))
+        self.last_pts = list(points or [])
+        self.progress, self.cancel, self.log = progress, cancel, (log or (lambda *_: None))
+
+    @staticmethod
+    def auto_chunk():
+        import torch
+        try:
+            import psutil
+            ram = psutil.virtual_memory().available
+        except Exception:
+            ram = 8 << 30
+        free = torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else 8 << 30
+        by_gpu = int(free * 0.45 / (7.6 * 2 ** 20))       # fp16 1008^2 frame + tracker state per frame
+        by_ram = int(ram * 0.40 / (14 * 2 ** 20))        # PIL frame + resized fp16 copy + stacked tensor
+        return int(max(48, min(900, by_gpu, by_ram)))
+
+    def add(self, k, frame):
+        self.buf.append((k, frame))
+        return self._run() if len(self.buf) >= self.chunk else []
+
+    def finish(self):
+        return self._run() if len(self.buf) > (0 if self.first else 1) else []
+
+    def _prompt_points(self):
+        if self.first or self.text:
+            return self.points
+        if self.prev_main is not None and self.prev_main.sum() >= 12:
+            pts = _mask_points(self.prev_main)
+            if pts:
+                self.last_pts = pts
+                return pts
+        self.log("SAM 3.1: subject not visible at a chunk boundary; re-using its last known position")
+        return self.last_pts
+
+    def _select(self, out):
+        ids = [int(i) for i in np.asarray(out.get("out_obj_ids", [])).reshape(-1)]
+        masks = out.get("out_binary_masks")
+        if masks is None or not ids:
+            self.lost += 1
+            return None, None
+        masks = np.asarray(masks)
+        if masks.ndim == 4:
+            masks = masks[:, 0]
+        masks = masks.astype(bool)
+        union = masks.any(0)
+        main = None
+        if not self.text:
+            main = masks[ids.index(1)] if 1 in ids else None
+        else:
+            if self.primary in ids:
+                main = masks[ids.index(self.primary)]
+            else:
+                pick = None
+                if self.prev_main is not None:
+                    inter = (masks & self.prev_main).sum((1, 2))
+                    iou = inter / np.maximum(1, (masks | self.prev_main).sum((1, 2)))
+                    if iou.max() > 0.2:
+                        pick = int(iou.argmax())
+                if pick is None and (self.prev_main is None or self.lost >= self.lost_limit):
+                    pick = int(masks.sum((1, 2)).argmax())
+                if pick is not None:
+                    self.primary = ids[pick]
+                    main = masks[pick]
+        if main is not None and main.sum() >= 12:
+            self.prev_main = main
+            self.lost = 0
+        else:
+            main = None
+            self.lost += 1
+        return union, main
+
+    def _run(self):
+        import torch
+        from PIL import Image
+        frames = self.buf
+        skip_first = not self.first
+        imgs = [Image.fromarray(f) for _, f in frames]
+        if len(imgs) == 1:
+            imgs.append(imgs[0])           # a single frame would be treated as an image, not a video
+        res = []
+        self.primary = None                 # object ids restart in every session
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            st = self.m.init_state(resource_path=imgs, offload_video_to_cpu=False, async_loading_frames=False)
+            try:
+                if self.text:
+                    _, first_out = self.m.add_prompt(st, 0, text_str=self.text, output_prob_thresh=0.5)
+                else:
+                    pts = self._prompt_points()
+                    _, first_out = self.m.add_prompt(
+                        st, 0, points=torch.tensor([[x, y] for x, y, _ in pts], dtype=torch.float32),
+                        point_labels=torch.tensor([int(l) for _, _, l in pts], dtype=torch.int32),
+                        obj_id=1, rel_coordinates=True)
+                seen = set()
+                for fi, out in self.m.propagate_in_video(st, start_frame_idx=0, max_frame_num_to_track=None,
+                                                         reverse=False, output_prob_thresh=0.5):
+                    st.get("cached_frame_outputs", {}).pop(fi, None)
+                    if fi >= len(frames) or fi in seen or not isinstance(out, dict):
+                        continue
+                    seen.add(fi)
+                    union, main = self._select(out)
+                    if not (skip_first and fi == 0):
+                        res.append((frames[fi][0], union, main))
+                    if self.progress:
+                        self.progress(frames[fi][0])
+                    if self.cancel is not None and self.cancel.is_set():
+                        break
+                if 0 not in seen and isinstance(first_out, dict) and not skip_first:
+                    union, main = self._select(first_out)
+                    res.append((frames[0][0], union, main))
+            finally:
+                try:
+                    self.m.reset_state(st)
+                except Exception:
+                    pass
+                del st
+                torch.cuda.empty_cache()
+        self.first = False
+        self.buf = [frames[-1]]
+        res.sort(key=lambda r: r[0])
+        return res
+
+
 def track_video(src, meta, prompt_time: float, points, model_key: str, stride: int, ctx: E.JobContext,
-                work_dir: str, tracker_factory=None) -> dict:
+                work_dir: str, tracker_factory=None, prompt_text: str = "", chunk_tracker=None) -> dict:
     """Pass 1: run the tracker over the whole clip (from the prompt frame on). Returns per-frame centre,
-    box, presence and a compact mask (packed bits)."""
+    box, presence and a compact mask (packed bits). With SAM 3.1 the subject can also be given as text; then
+    `masks` covers every matching object (e.g. all faces for blurring) and centre/box follow the main one."""
     import torch
     F = torch.nn.functional
     fps = meta["fps"]
@@ -400,24 +736,78 @@ def track_video(src, meta, prompt_time: float, points, model_key: str, stride: i
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
            "-vf", ",".join(E._base_filters(plan) + [f"scale={tw}:{th}:flags=area", "format=rgb24"]),
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    if tracker_factory is None and TEST_FAKE_MODELS:
+    prompt_text = re.sub(r"\s+", " ", (prompt_text or "")).strip()[:80]
+    tracker = chunker = None
+    if tracker_factory is None and chunk_tracker is None and TEST_FAKE_MODELS and model_key == "sam3.1":
+        fake = FakeSam31()
+        chunk_tracker = lambda **kw: Sam31ChunkTracker(fake, chunk=50, **kw)  # noqa: E731
+        ctx.log("TEST MODE: fake SAM 3.1 (red blobs) in chunks of 50 frames")
+    if tracker_factory is None and chunk_tracker is None and TEST_FAKE_MODELS:
         class _Red:      # automated tests only: segments pure red pixels
             def step(self, frame, points=None):
                 import torch
                 f = frame.astype(np.int16)
                 return torch.from_numpy((f[..., 0] > 170) & (f[..., 1] < 90) & (f[..., 2] < 90))
         tracker_factory = _Red
-        ctx.log("TEST MODE: colour tracker instead of SAM 2.1")
-    if tracker_factory is None:
-        ctx.update(stage="Loading SAM 2.1", progress=0.02)
-        model, proc, device, dtype = get_sam2(model_key)
-        tracker = StreamingTracker(model, proc, device, dtype)
-        ctx.log(f"Tracking with {SAM2_MODELS[model_key][1]} on {device} ({str(dtype).split('.')[-1]}), "
-                f"{tw}x{th}, every {stride} frame(s)")
-    else:
+        ctx.log("TEST MODE: colour tracker instead of SAM")
+    state = {"done": 0}
+
+    def _progress(k):
+        state["done"] += 1
+        if time.time() - state.get("t", 0) > 0.5:
+            state["t"] = time.time()
+            ctx.update(progress=0.03 + 0.42 * min(1.0, (k + 1) / n_total),
+                       fps=round(state["done"] / max(1e-6, time.time() - t0), 1), stab_frame=k + 1, stab_total=n_total)
+
+    if chunk_tracker is not None:
+        chunker = chunk_tracker(points=None if prompt_text else points, text=prompt_text or None, fps=fps,
+                                progress=_progress, cancel=ctx.cancel_event, log=ctx.log)
+    elif tracker_factory is not None:
+        if prompt_text:
+            raise StudioError("Describing the subject in words needs SAM 3.1.")
         tracker = tracker_factory()
+    else:
+        if model_key == "sam3.1":
+            ctx.update(stage="Loading SAM 3.1", progress=0.02)
+            try:
+                model = get_sam31()
+                chunker = Sam31ChunkTracker(model, points=None if prompt_text else points, text=prompt_text or None,
+                                            fps=fps, progress=_progress, cancel=ctx.cancel_event, log=ctx.log)
+                what = f'"{prompt_text}"' if prompt_text else "the tapped subject"
+                ctx.log(f"Tracking {what} with SAM 3.1 on the GPU (bf16), {tw}x{th}, every {stride} frame(s), "
+                        f"chunks of {chunker.chunk} frames")
+            except StudioError as e:
+                if prompt_text:
+                    raise
+                ctx.log(f"WARNING: {e} Falling back to SAM 2.1 Base+.")
+                model_key = "base"
+        if chunker is None:
+            if prompt_text:
+                raise StudioError("Describing the subject in words needs SAM 3.1.")
+            ctx.update(stage="Loading SAM 2.1", progress=0.02)
+            model, proc, device, dtype = get_sam2(model_key)
+            tracker = StreamingTracker(model, proc, device, dtype)
+            ctx.log(f"Tracking with {SAM2_MODELS[model_key][1]} on {device} ({str(dtype).split('.')[-1]}), "
+                    f"{tw}x{th}, every {stride} frame(s)")
+    results = {}
+
+    def record(k, union, main):
+        if union is not None and not isinstance(union, np.ndarray):
+            union = union.cpu().numpy()
+        if main is not None and not isinstance(main, np.ndarray):
+            main = main.cpu().numpy()
+        entry = [False, None, None, None]
+        if main is not None and main.sum() >= 12:
+            ys, xs = np.nonzero(main)
+            entry[0] = True
+            entry[1] = (float(xs.mean()) / tw, float(ys.mean()) / th)
+            entry[2] = (xs.min() / tw, ys.min() / th, (xs.max() + 1) / tw, (ys.max() + 1) / th)
+        if union is not None and union.sum() >= 12:
+            small = F.interpolate(torch.from_numpy(union)[None, None].float(), size=(mh, mw), mode="area")[0, 0] > 0.5
+            entry[3] = np.packbits(small.numpy(), axis=1)
+        results[k] = entry
+
     present, center, box, masks = [], [], [], []
-    last_mask = None
     log_path = os.path.join(work_dir, "ffmpeg.log")
     os.makedirs(work_dir, exist_ok=True)
     t0 = last = time.time()
@@ -435,32 +825,15 @@ def track_video(src, meta, prompt_time: float, points, model_key: str, stride: i
             k = n
             n += 1
             if k < k0 or ((k - k0) % stride and k != k0):
-                present.append(None)
-                center.append(None)
-                box.append(None)
-                masks.append(None)
                 continue
             frame = np.frombuffer(buf, np.uint8).reshape(th, tw, 3)
-            m = tracker.step(frame, points if k == k0 else None)
             tracked += 1
-            area = int(m.sum())
-            if area >= 12:
-                ys, xs = torch.nonzero(m, as_tuple=True)
-                x0, x1 = xs.min().item() / tw, (xs.max().item() + 1) / tw
-                y0, y1 = ys.min().item() / th, (ys.max().item() + 1) / th
-                cx, cy = xs.float().mean().item() / tw, ys.float().mean().item() / th
-                small = F.interpolate(m[None, None].float(), size=(mh, mw), mode="area")[0, 0] > 0.5
-                pk = np.packbits(small.cpu().numpy(), axis=1)
-                present.append(True)
-                center.append((cx, cy))
-                box.append((x0, y0, x1, y1))
-                masks.append(pk)
-                last_mask = pk
-            else:
-                present.append(False)
-                center.append(None)
-                box.append(None)
-                masks.append(None)
+            if chunker is not None:
+                for kk, u, mm in chunker.add(k, frame.copy()):
+                    record(kk, u, mm)
+                continue
+            m = tracker.step(frame, points if k == k0 else None)
+            record(k, m, m)
             if time.time() - last > 0.5:
                 last = time.time()
                 f = min(1.0, n / n_total)
@@ -469,7 +842,26 @@ def track_video(src, meta, prompt_time: float, points, model_key: str, stride: i
         p.stdout.close()
         p.wait()
     ctx.check()
+    if chunker is not None:
+        for kk, u, mm in chunker.finish():
+            record(kk, u, mm)
+        ctx.check()
+    for k in range(n):
+        e = results.get(k)
+        if e is None:
+            present.append(None)
+            center.append(None)
+            box.append(None)
+            masks.append(None)
+        else:
+            present.append(e[0])
+            center.append(e[1])
+            box.append(e[2])
+            masks.append(e[3])
     if not any(x for x in present if x):
+        if prompt_text:
+            raise StudioError(f'Nothing matching "{prompt_text}" was found. Try a simpler description '
+                              '(e.g. "dog", "person in red") or tap the subject instead.')
         raise StudioError("The subject could not be found. Tap directly on it (and pick a frame where it is "
                           "clearly visible).")
     el = time.time() - t0

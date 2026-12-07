@@ -43,7 +43,7 @@ The web app runs on this Colab runtime and is published through a temporary **Cl
 | Audio | ffmpeg `atempo` (keeps pitch) or tape-style, sample-accurate alignment | – |
 | Smart speed (speed up the boring parts, keep the action) | **auto-editor** sound/motion analysis + camera-compensated action detection, smooth ramps | conventional analysis |
 | CapCut-style captions (word-by-word highlight) | **Whisper large-v3-turbo** (faster-whisper) word timestamps → animated ASS → burned in, editable text, SRT export | ✅ AI |
-| Tracking: follow (auto 9:16 reframe), lock, blur, label | **SAM 2.1** (transformers, streaming, bounded memory) + GPU rendering | ✅ AI |
+| Tracking: follow (auto 9:16 reframe), lock, blur, label | **SAM 3.1** (Meta, Object Multiplex): tap the subject **or describe it** ("the dog", "faces"); SAM 2.1 as ungated fallback; GPU rendering | ✅ AI |
 | Video generation (optional) | **ComfyUI + MiniMax-H3** with the **Turbo LoRA** (4–8 steps), behind its own password-protected link | ✅ AI |
 | Encoding | NVENC (L4) or x264/x265 (A100 has **no** NVENC) | – |
 
@@ -163,7 +163,8 @@ else:
 # ======================================================================= 3. deps
 md(r"""## 3 · Dependencies
 Installs only what is missing: `spandrel` (loads Real-ESRGAN weights without the outdated `basicsr` package), `fastapi`/`uvicorn`
-(web server), OpenCV, `auto-editor` (smart speed analysis), `faster-whisper` (captions), a recent `transformers` (SAM 2.1 tracking),
+(web server), OpenCV, `auto-editor` (smart speed analysis), `faster-whisper` (captions), Meta's `sam3` package pinned to a reviewed
+commit (SAM 3.1 tracking; installed without its `numpy<2` pin so Colab's NumPy stays), a recent `transformers` (SAM 2.1 fallback),
 `aiohttp`, and the `cloudflared` binary. PyTorch, CUDA and NumPy from the Colab image are used as they are, so nothing gets reinstalled.
 """)
 code(r'''
@@ -188,6 +189,33 @@ if missing:
         print(r.stdout[-2000:], r.stderr[-2000:]); raise RuntimeError("pip install failed (see above)")
 else:
     print("All Python packages already present: nothing to install.")
+# SAM 3.1: Meta's official package (github.com/facebookresearch/sam3), pinned. --no-deps keeps Colab's NumPy 2.x
+# (the package pins numpy<2 but runs on 2.x); its real dependencies are installed separately if missing.
+SAM3_COMMIT = "31cb7e624e4fe95301b1be1d4e809111593d2e45"
+_marker = f"{BIN}/.sam3_{SAM3_COMMIT[:12]}"
+if importlib.util.find_spec("sam3") is None or not os.path.isfile(_marker):
+    from importlib.metadata import version as _v
+    deps = [spec for mod, spec in {"ftfy": "ftfy", "regex": "regex", "iopath": "iopath>=0.1.10", "einops": "einops",
+                                   "pycocotools": "pycocotools"}.items() if importlib.util.find_spec(mod) is None]
+    try:
+        if tuple(int(x) for x in _v("timm").split(".")[:3]) < (1, 0, 17): deps.append("timm>=1.0.17")
+    except Exception:
+        deps.append("timm>=1.0.17")
+    print("Installing SAM 3.1 (Meta sam3 @", SAM3_COMMIT[:7] + ")", "+", ", ".join(deps) or "no extra deps")
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *deps], capture_output=True, text=True) if deps else None
+    r2 = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps",
+                         f"git+https://github.com/facebookresearch/sam3.git@{SAM3_COMMIT}"], capture_output=True, text=True)
+    if (r and r.returncode) or r2.returncode:
+        print("⚠️ SAM 3.1 install failed: tracking will use SAM 2.1.\n", ((r.stderr if r else "") + r2.stderr)[-1500:])
+    else:
+        open(_marker, "w").close()
+try:
+    import pkg_resources  # noqa: F401  (sam3 imports it; removed from very new setuptools)
+except Exception:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "setuptools<81"], capture_output=True)
+_chk = subprocess.run([sys.executable, "-c", "import sam3.model_builder"], capture_output=True, text=True)
+print("SAM 3.1 package:", "✓ importable" if _chk.returncode == 0 else "✗ " + (_chk.stderr.strip().splitlines() or ["?"])[-1][:200])
+
 import spandrel, fastapi, uvicorn, cv2, numpy, torch, transformers, faster_whisper
 print(f"spandrel {spandrel.__version__} | fastapi {fastapi.__version__} | uvicorn {uvicorn.__version__} | "
       f"opencv {cv2.__version__} | numpy {numpy.__version__} | torch {torch.__version__}")
@@ -205,6 +233,10 @@ print(subprocess.run([CLOUDFLARED, "--version"], capture_output=True, text=True)
 
 # ======================================================================= 4. models
 md(r"""## 4 · AI models
+**SAM 3.1 (tracking) is gated by Meta.** Once: request access on https://huggingface.co/facebook/sam3.1 (approval is manual), then add
+your Hugging Face token as a Colab **secret** named `HF_TOKEN` (🔑 icon on the left, turn on *Notebook access*). The token stays in
+Colab's secret store, it is never printed or written to a file. Without it, tracking uses SAM 2.1 (no access needed).
+
 Downloads and **verifies (SHA-256)** the model weights:
 * **RIFE 4.25** (recommended by the RIFE author) and **4.26**: Practical-RIFE weights, from the vs-rife GitHub release (mirror of the official
   Google-Drive files, which often hit download quotas). A Hugging Face mirror is the fallback.
@@ -283,7 +315,34 @@ for fn, url in (("Poppins-ExtraBold.ttf", "https://raw.githubusercontent.com/goo
         try: fetch(url, f"{MODELS}/fonts/{fn}")
         except Exception as e: print("font", fn, "failed:", e)
 print("✓ caption fonts")
-print("ℹ️ Whisper (captions) and SAM 2.1 (tracking) download automatically from Hugging Face the first time they are used.")
+# Hugging Face token (Colab secret HF_TOKEN) -> environment only, for the gated SAM 3.1 checkpoint
+_tok = None
+try:
+    from google.colab import userdata
+    _tok = userdata.get("HF_TOKEN")
+except Exception as e:
+    print(f"ℹ️ No HF_TOKEN secret available ({e.__class__.__name__}).")
+if _tok:
+    os.environ["HF_TOKEN"] = _tok.strip()
+del _tok
+SAM31_OK = False
+if os.environ.get("HF_TOKEN"):
+    try:
+        from huggingface_hub import hf_hub_download
+        print("SAM 3.1 checkpoint (~3.5 GB, cached after the first run)…")
+        hf_hub_download("facebook/sam3.1", "sam3.1_multiplex.pt", cache_dir=f"{MODELS}/sam31")
+        SAM31_OK = True
+        print("✓ SAM 3.1 ready")
+    except Exception as e:
+        msg = str(e)
+        if "gated" in msg.lower() or "403" in msg or "401" in msg or "GatedRepo" in e.__class__.__name__:
+            print("✗ Your token has no access to facebook/sam3.1 yet: request it on https://huggingface.co/facebook/sam3.1 "
+                  "(approval is manual) and re-run this cell. Tracking uses SAM 2.1 meanwhile.")
+        else:
+            print(f"✗ SAM 3.1 download failed ({e.__class__.__name__}): tracking uses SAM 2.1. Re-run this cell to retry.")
+else:
+    print("ℹ️ SAM 3.1 skipped (no HF_TOKEN secret): tracking uses SAM 2.1, and describing a subject in words is unavailable.")
+print("ℹ️ Whisper (captions) and SAM 2.1 download automatically from Hugging Face the first time they are used.")
 if problems:
     print("\n⚠️ Missing models:", problems, "→ the related features will be disabled. Re-run this cell to retry.")
 else:
@@ -589,7 +648,8 @@ def _start_tunnel(protocol, port=PORT, log_name="cloudflared.log", health="/heal
     cmd = [CLOUDFLARED, "tunnel", "--no-autoupdate", "--protocol", protocol, "--edge-ip-version", "auto",
            "--url", f"http://127.0.0.1:{port}"]
     if EMAILS: cmd += ["--allowed-mail", ",".join(EMAILS)]
-    p = subprocess.Popen(cmd, stdout=open(log_path, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    p = subprocess.Popen(cmd, stdout=open(log_path, "a"), stderr=subprocess.STDOUT, start_new_session=True,
+                         env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")})
     url, registered = None, False
     for _ in range(60):
         log = open(log_path).read()
@@ -628,10 +688,11 @@ GEN_URL = None
 if ENABLE_VIDEO_GENERATION and os.environ.get("STUDIO_COMFY_OUT"):
     print("Starting ComfyUI (MiniMax-H3)…")
     import torch
+    env_gen = {k: v for k, v in env.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}   # not needed there
     comfy = subprocess.Popen([f"{COMFY_VENV}/bin/python", "main.py", "--listen", "127.0.0.1", "--port", "8188",
                               "--disable-auto-launch"] + ([] if torch.cuda.is_available() else ["--cpu"]), cwd=COMFY, stdout=open(f"{ROOT}/comfy.log", "a"),
-                             stderr=subprocess.STDOUT, start_new_session=True)
-    gate = subprocess.Popen([sys.executable, f"{APP}/studio_comfy_proxy.py", "--port", "7861"], cwd=APP, env=env,
+                             stderr=subprocess.STDOUT, start_new_session=True, env=env_gen)
+    gate = subprocess.Popen([sys.executable, f"{APP}/studio_comfy_proxy.py", "--port", "7861"], cwd=APP, env=env_gen,
                             stdout=open(f"{ROOT}/comfy_proxy.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(180):
         if _get("http://127.0.0.1:8188/system_stats") == 200: break

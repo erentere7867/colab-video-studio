@@ -341,7 +341,8 @@ def status():
         "uptime": int(time.time() - STARTED),
         "tools": tools_status(),
         "asr_models": TL.ASR_MODELS,
-        "sam_models": {k: v[1] for k, v in TL.SAM2_MODELS.items()},
+        "sam_models": {k: v[1] for k, v in TL.TRACK_MODELS.items()},
+        "sam_default": "sam3.1" if TL.sam31_status() in ("ready", "no-access") else "base",
         "caption_styles": {k: v["label"] for k, v in TL.CAPTION_STYLES.items()},
         "comfy": comfy_status(),
     }
@@ -352,7 +353,8 @@ def tools_status():
     ae = E.AUTO_EDITOR
     return {"auto_editor": bool(shutil.which(ae) or os.path.isfile(ae)),
             "whisper": importlib.util.find_spec("faster_whisper") is not None,
-            "sam2": importlib.util.find_spec("transformers") is not None}
+            "sam2": importlib.util.find_spec("transformers") is not None,
+            "sam31": TL.sam31_status()}
 
 
 def comfy_status():
@@ -708,15 +710,20 @@ async def tool_track(request: Request):
         pts = [(float(x), float(y), 1 if int(l) else 0) for x, y, l in (body.get("points") or [])][:8]
     except (TypeError, ValueError):
         return err(400, "Invalid points")
-    if not pts or not any(l for _, _, l in pts) or not all(0 <= x <= 1 and 0 <= y <= 1 for x, y, _ in pts):
-        return err(400, "Tap the subject on the frame first")
+    prompt = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f]", "", str(body.get("prompt") or ""))).strip()[:80]
+    if prompt:
+        pts = []
+    elif not pts or not any(l for _, _, l in pts) or not all(0 <= x <= 1 and 0 <= y <= 1 for x, y, _ in pts):
+        return err(400, "Tap the subject on the frame first (or describe it)")
     effect = str(body.get("effect") or "follow")
     if effect not in ("follow", "lock", "blur", "label"):
         return err(400, "Invalid effect")
-    model = str(body.get("model") or "base")
-    if model not in TL.SAM2_MODELS:
+    model = str(body.get("model") or "sam3.1")
+    if model not in TL.TRACK_MODELS:
         return err(400, "Invalid tracking model")
-    o = {"time": t, "points": pts, "model": model, "effect": effect,
+    if prompt and model != "sam3.1":
+        return err(400, "Describing the subject needs the SAM 3.1 tracker")
+    o = {"time": t, "points": pts, "prompt": prompt, "model": model, "effect": effect,
          "stride": int(min(4, max(1, int(body.get("stride") or 1)))),
          "aspect": str(body.get("aspect") or "9:16"), "zoom": float(min(3, max(1, float(body.get("zoom") or 1)))),
          "smooth": float(min(3, max(0, float(body.get("smooth") if body.get("smooth") is not None else 0.5)))),
@@ -1077,7 +1084,8 @@ def run_tool_job(j, m, work, out, ctx):
     elif j["type"] == "track":
         import hashlib
         import pickle
-        key = hashlib.sha1(json.dumps([o["time"], o["points"], o["model"], o["stride"]]).encode()).hexdigest()[:16]
+        key = hashlib.sha1(json.dumps([o["time"], o["points"], o.get("prompt", ""), o["model"], o["stride"]])
+                           .encode()).hexdigest()[:16]
         cache = os.path.join(DIRS["media"], m["id"], f"track_{key}.pkl")
         tr = None
         if os.path.isfile(cache):
@@ -1089,7 +1097,8 @@ def run_tool_job(j, m, work, out, ctx):
                 tr = None
         if tr is None:
             ctx.update(stage="Tracking subject", progress=0.02)
-            tr = TL.track_video(m["path"], meta, o["time"], o["points"], o["model"], o["stride"], ctx, work)
+            tr = TL.track_video(m["path"], meta, o["time"], o["points"], o["model"], o["stride"], ctx, work,
+                                prompt_text=o.get("prompt", ""))
             os.makedirs(os.path.dirname(cache), exist_ok=True)
             with open(cache, "wb") as f:
                 pickle.dump(tr, f)

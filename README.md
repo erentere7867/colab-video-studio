@@ -8,7 +8,8 @@ A browser-controlled AI video studio that runs on a Colab GPU (L4 / A100), publi
 * **Enhance:** AI frame interpolation (RIFE), correct speed-up/slow-down with smooth motion, **smart speed** (auto-editor: speed through
   the boring parts, keep the action at 1×), fast GPU stabilisation, AI upscaling/denoise (Real-ESRGAN)
 * **Captions:** CapCut-style word-by-word captions (Whisper large-v3-turbo), editable text, 5 styles, SRT/ASS export
-* **Track:** tap a subject → SAM 2.1 follows it: auto-reframe to 9:16, lock it in place, blur it (or the background), attach a label
+* **Track:** tap a subject **or describe it** ("the dog", "faces") → SAM 3.1 follows it: auto-reframe to 9:16, lock it in place,
+  blur it (or the background, or every face), attach a label
 * **Generate (optional, A100):** ComfyUI + MiniMax-H3 with the Turbo LoRA (4–8 steps) on its own login-protected link; generated clips
   import straight into the studio
 
@@ -17,12 +18,12 @@ A browser-controlled AI video studio that runs on a Colab GPU (L4 / A100), publi
 |---|---|
 | `Cloud_Video_Studio.ipynb` | **The notebook: all you need.** Self-contained; it writes the files below onto the Colab runtime. |
 | `studio_engine.py` | Processing engine (probe, vidstab, RIFE, Real-ESRGAN, timing, audio, encode, validation) |
-| `studio_tools.py` | Captions (faster-whisper → animated ASS → burn-in) and tracking (SAM 2.1 streaming + GPU effects) |
+| `studio_tools.py` | Captions (faster-whisper → animated ASS → burn-in) and tracking (SAM 3.1 in chunks / SAM 2.1 streaming + GPU effects) |
 | `studio_comfy_proxy.py` | Login gate in front of ComfyUI (HTTP + websocket proxy) |
 | `studio_server.py` | FastAPI web server (auth, chunked uploads, jobs, tools, Drive and ComfyUI-output access) |
 | `static/` | Web interface (HTML/CSS/JS, no external dependencies) |
 | `tests/run_tests.py` | End-to-end pipeline tests on synthetic videos (`--colab` for the in-notebook self-test, `--bench` for GPU speed) |
-| `tests/test_tools.py` | Captions + tracking tests (`--real` uses the real SAM 2.1 / Whisper models: run by the notebook self-test) |
+| `tests/test_tools.py` | Captions + tracking tests (`--real` uses the real SAM 3.1 / SAM 2.1 / Whisper models: run by the notebook self-test) |
 | `tests/test_server.py` | HTTP/security/tool-flow tests against a running server |
 | `build_notebook.py` | Regenerates the notebook from the source files (`python build_notebook.py`) |
 | `TEST_RESULTS.md` · `requirements.txt` | Test report · dependency list |
@@ -41,6 +42,11 @@ Edit the `.py`/`static` files, then run `python build_notebook.py` to rebuild th
 6. Upload a video → pick speed / fps / resolution / stabilisation → **Start processing** → **Download**.
 7. When finished, tick **STOP_STUDIO** in **step 13** and run it (stops the tunnel; the link dies immediately).
    "Run all" never stops the app: step 13 does nothing unless the box is ticked.
+
+**SAM 3.1 (best tracking, text prompts):** Meta gates it. Once: request access on https://huggingface.co/facebook/sam3.1 (approved
+manually, can take a while), create a token on https://huggingface.co/settings/tokens (type *Read*), and add it in Colab as a **secret**
+(🔑 on the left) named `HF_TOKEN` with *Notebook access* on. Never paste the token into a notebook cell or a chat. Step 4 downloads the
+checkpoint (~3.5 GB). Without it, tracking falls back to SAM 2.1 (taps only).
 
 **Video generation:** pick an **A100** runtime, tick `ENABLE_VIDEO_GENERATION` in step 1, then Run all. Step 7 installs ComfyUI and
 downloads MiniMax-H3 + the Turbo LoRA (~55 GB, several minutes); step 11 prints a second **Generate** link (same login). In ComfyUI
@@ -74,7 +80,9 @@ disconnects idle runtimes.
    You get the captioned MP4 plus `.srt` and `.ass` files. To caption a processed video, use **↺ Use as source** on the result first.
 
 ### Track tab
-Scrub to a frame where the subject is clearly visible and **tap it** (right-click / long-press marks something as *not* the subject).
+Scrub to a frame where the subject is clearly visible and **tap it** (right-click / long-press marks something as *not* the subject),
+**or type what to track** (SAM 3.1 only): "the dog", "person in red", "faces". A description finds *every* match: Blur then hides all of
+them (e.g. every face), while Follow / Lock / Label stick to the largest one and keep following it.
 Effects: **Follow** (virtual camera operator, e.g. landscape → 9:16 with smooth panning), **Lock** (subject stays fixed, the zoom is
 computed so no borders show), **Blur** (the subject for privacy, or the background for a portrait look; blur or pixelate) and **Label**
 (text that moves with the subject). The tracking is cached, so trying another effect on the same subject skips the tracking pass.
@@ -157,10 +165,13 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 * **Captions: faster-whisper + libass.** Whisper large-v3-turbo gives word timestamps in 99 languages; CapCut-style output needs
   per-word highlight/animation, which ASS subtitles (rendered by FFmpeg's libass) do natively, with no video re-render per word.
   Fonts are Google Fonts (Poppins, Anton; OFL) and support Turkish.
-* **Tracking: SAM 2.1 via transformers (streaming).** SAM 3 adds text prompts but is gated on Hugging Face and access is often refused,
-  so SAM 2.1 (Apache-2.0, ungated) is used. The transformers streaming session keeps every frame and every frame's memory forever
-  (~12 MB per frame), which would exhaust memory on long videos; the studio passes explicit frame indices and prunes everything older
-  than the model's memory window (24 frames).
+* **Tracking: SAM 3.1 (official `sam3` package), SAM 2.1 fallback.** SAM 3.1 (March 2026) adds text prompts and Object Multiplex
+  and has no Hugging Face transformers port, so Meta's own package is installed, pinned to a reviewed commit, without its `numpy<2` pin.
+  Its video session keeps every frame on the GPU (1008×1008 fp16, ~6 MB per frame), so the studio runs it in chunks sized from free
+  VRAM/RAM (up to 900 frames); consecutive chunks share one frame, a tapped subject is re-prompted there with points from its last mask,
+  a described subject is re-detected and matched by overlap. The predictor's builder leaves bf16 autocast switched on in the calling
+  thread, so it is built in a helper thread and autocast is applied only around SAM calls (other tools keep their precision).
+  SAM 2.1 (Apache-2.0, ungated, transformers streaming with pruned memory) is used automatically if SAM 3.1 is unavailable.
 * **Generation: ComfyUI + MiniMax-H3 + Turbo LoRA.** ComfyUI has native H3 nodes (verified: every node of the Turbo example workflow
   exists in ComfyUI 0.47); the Turbo node repo was reviewed (no network/shell/eval code) and is pinned to commit 4274783. ComfyUI has
   no authentication, so it sits behind `studio_comfy_proxy.py` (same login, HMAC session cookie, websocket pass-through). It runs in its
@@ -204,7 +215,9 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 | Link shows Cloudflare **error 1033** | The tunnel isn't running (runtime stopped, step 11 re-run, which gives a new link, or step 13 ticked). Run step 11 again and use the new link. |
 | Self-test failure | Read the failing check's detail line. Run step 12 and look at the logs. The `TEST_RESULTS.md` tolerances explain each check. |
 | Captions: "Could not load the speech model" | Hugging Face download failed; re-run. For Turkish, set the language explicitly (better accuracy). |
-| Tracking loses the subject | Tap again on a frame where it is large and clear, add a negative tap on a similar-looking neighbour, use the Large model, or "Every frame". |
+| Tracking loses the subject | Tap again on a frame where it is large and clear, add a negative tap on a similar-looking neighbour, use SAM 3.1 and "Every frame". |
+| "SAM 3.1 needs a Hugging Face token…" / log says "Falling back to SAM 2.1" | Add the `HF_TOKEN` secret, make sure https://huggingface.co/facebook/sam3.1 shows access granted, re-run steps 4 and 11. |
+| Text prompt finds nothing | Use a short noun phrase ("dog", "red car", "face"); pick a start frame where it is visible. |
 | Generate link missing | `ENABLE_VIDEO_GENERATION` must be ticked before step 7 and step 11; check step 12 → `comfy.log`. Out-of-memory → use an A100. |
 | ComfyUI asks for a missing model | Re-run step 7 (downloads resume); the workflow expects the files listed in step 7. |
 | Anything else | Step 12 (diagnostics) prints process state, health checks, disk usage and log tails. |
@@ -229,9 +242,11 @@ the build environment had no GPU and no access to trycloudflare.com).
 * Hardware not verified by me: L4/A100 speed, FP16 CUDA behaviour and NVENC were **not** tested (CPU only). Step 10 checks them on your runtime.
 * Stabilisation is image-based (fast engine or vidstab), not AI. It does not fix rolling-shutter "jello" or motion blur inside frames.
   Gyroflow is not integrated (see §4).
-* **Not verified here (no GPU, no Hugging Face access in the build sandbox):** MiniMax-H3 generation itself (model download, VRAM/RAM
-  fit, speed), real SAM 2.1 tracking quality/speed, real Whisper transcription. The self-test (step 10) runs SAM 2.1 and Whisper on your
-  runtime; generation is checked by running the workflow.
+* **Not verified here (no GPU, no Hugging Face access in the build sandbox, and running Meta's sam3 code was not possible here):**
+  SAM 3.1 itself (install, load, speed, quality), MiniMax-H3 generation (download, VRAM/RAM fit, speed), real SAM 2.1 and Whisper.
+  The SAM 3.1 integration was written against the pinned source and tested with a stand-in that mimics its API. The self-test (step 10)
+  runs SAM 3.1 (tap + text), SAM 2.1 and Whisper on your runtime; generation is checked by running the workflow.
+* SAM 3.1 access is approved manually by Meta and is sometimes refused; then tracking uses SAM 2.1 and text prompts are unavailable.
 * Video generation needs ~55 GB of downloads per new runtime and ~50 GB RAM (A100). On an L4 runtime it will likely run out of RAM.
 * Tracking starts at the frame you tap; before that frame the effect uses the first tracked position. If the subject leaves the frame,
   follow/lock hold the last position, blur/label switch off until it is found again.
@@ -255,7 +270,8 @@ the build environment had no GPU and no access to trycloudflare.com).
 * Gyroflow: https://github.com/gyroflow/gyroflow · CLI docs: https://docs.gyroflow.xyz/app/advanced-usage/command-line-cli
 * auto-editor: https://github.com/WyattBlue/auto-editor (Unlicense)
 * faster-whisper: https://github.com/SYSTRAN/faster-whisper · Whisper large-v3-turbo: https://huggingface.co/openai/whisper-large-v3-turbo
-* SAM 2 video in transformers: https://huggingface.co/docs/transformers/en/model_doc/sam2_video · SAM 3: https://ai.meta.com/sam3/
+* SAM 3 / 3.1 code: https://github.com/facebookresearch/sam3 (release notes RELEASE_SAM3p1.md) · weights: https://huggingface.co/facebook/sam3.1 (SAM License)
+* SAM 2 video in transformers (fallback): https://huggingface.co/docs/transformers/en/model_doc/sam2_video
 * ComfyUI: https://github.com/comfyanonymous/ComfyUI · MiniMax-H3 in ComfyUI: https://docs.comfy.org/tutorials/video/minimax/minimax-h3
 * MiniMax-H3 weights (ComfyUI repack): https://huggingface.co/Comfy-Org/MiniMax-H3 · Turbo LoRA: https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora · nodes: https://github.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo
 * Fonts: https://github.com/google/fonts (Poppins, Anton; SIL OFL)
