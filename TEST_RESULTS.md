@@ -8,11 +8,13 @@ Test clips are small (mostly 320×180) so the CPU can run the **real** pipeline 
 
 | Suite | Result |
 |---|---|
-| Engine end-to-end (`tests/run_tests.py`, all cases) | **42 / 42 passed** (v2, with the fast stabiliser) |
-| Server / API / security (`tests/test_server.py`) | **31 / 31 passed** |
+| Engine end-to-end (`tests/run_tests.py`, all cases) | **45 / 45 passed** (v3: fast stabiliser + 3 smart-speed cases) |
+| Captions + tracking (`tests/test_tools.py`, synthetic subject, stand-in models) | **24 / 24 passed** |
+| Server / API / security + tool flows (`tests/test_server.py`) | **45 / 45 passed** |
+| ComfyUI login proxy against a **real ComfyUI 0.47** (CPU) + the pinned MiniMax-H3 Turbo nodes | **12 / 12 passed** (every node of the Turbo example workflow is registered) |
 | Browser end-to-end (headless Chrome: login → chunked upload → settings → job → validation → download) | **passed**, no console errors |
 | UI screenshots desktop 1440 px + phone 390 px, strict CSP | **checked**, layout bugs found and fixed |
-| Whole notebook executed top to bottom in a Jupyter kernel | **all cells ran**. In-notebook self-test **17/17**. Tunnel cell fails as expected (Cloudflare blocked in sandbox) with a clear error |
+| Whole notebook executed top to bottom in a Jupyter kernel | **all cells ran**. In-notebook engine self-test **20/20**, tools **22/24** (the 2 failures are the real SAM 2.1 / Whisper downloads: Hugging Face is blocked in the sandbox). Tunnel cell fails as expected (Cloudflare blocked in sandbox) with a clear error |
 
 ## Engine cases
 
@@ -81,18 +83,35 @@ Notes
 * `rotated_portrait_60`: phone-style rotation metadata → correctly output as 180×320 portrait.
 * `8x_30fps_motionblur`: ≥2 source frames per output frame → frames blended (labelled conventional).
 
-## Server / security cases (31)
+## Smart speed (auto-editor)
+Synthetic clips with talking (beep) sections, action (a moving subject on a shaking camera) and idle stretches:
+* `smart_audio_8x_30fps`: speech sections kept at exactly 1×, idle at 8×. **A/V sync inside kept sections 4–8 ms**; total duration matches the time map.
+* `smart_action_6x_60fps`: the camera-compensated *action* detector finds the moving subject while ignoring pure camera shake; idle at 6×.
+* `smart_audio_action_tape`: combined detection with tape-style audio.
+Bugs found and fixed while testing: activity margin applied after blip removal (0% detected), camera compensation cancelling the subject's
+own motion on low-texture frames, ~100 ms drift from ramps that overlapped speech (ramps now live inside idle parts).
+
+## Captions + tracking cases (24)
+* Captions: word grouping (1–3 words, no gaps/flicker between groups), all 5 styles burned in and checked by pixel sampling, SRT/ASS valid,
+  transcript edits keep timings. Uses a fake transcript (no Whisper download here).
+* Tracking: a red box moving over a grey texture; a colour tracker stands in for SAM 2.1. Checks **follow** (subject stays centred in a
+  9:16 crop), **lock** (subject position steady, no borders), **blur / pixelate subject**, **blur background**, **label** follows the box.
+* SAM 2.1 streaming API with random weights: masks produced frame by frame and **memory stays bounded** (old frames pruned).
+* `--real` (run by the notebook self-test on Colab): real SAM 2.1 IoU on the moving box and a real Whisper load.
+
+## Server / security cases (45)
 Unauthenticated API → 401 · missing CSRF header → 403 · wrong password → 401 · login cookie HttpOnly + SameSite=Strict · CSP present ·
 bad extension / oversize rejected · non-video content detected · **chunked upload with a simulated stale retry (409 + resume position)** ·
 media ready + browser preview + HTTP Range 206 · plan math (2×@120 from 30 fps = 240 frames, 120 AI) · invalid settings rejected with a message ·
 job runs, incremental logs, validation OK · download with attachment header · output preview Range · save to Drive output folder ·
 Drive listing shows only videos in the input folder · `../` and absolute-path imports blocked · Drive import works ·
 **cancel a running job → status "cancelled" and temp files removed** (bug found and fixed: it was reported as "failed") · unknown ids → 404 ·
-logout invalidates the session.
+logout invalidates the session. v3 adds: smart-speed job, track job + cache reuse, result → "use as source", transcribe → edit → captions →
+SRT/ASS download, ComfyUI output import with `../` traversal blocked, Generate link only when ComfyUI is running.
 
 ## NOT verified (no hardware / network access in the build environment)
 * **Any GPU execution:** CUDA, FP16 RIFE/Real-ESRGAN on L4/A100, VRAM profiles, batch/tiling OOM fallbacks, real speed. The code paths are
-  the same as on CPU except `device="cuda"` / `dtype=float16`. Run **step 9** (self-test, optionally with the benchmark) on your runtime to verify them.
+  the same as on CPU except `device="cuda"` / `dtype=float16`. Run **step 10** (self-test, optionally with the benchmark) on your runtime to verify them.
 * **NVENC / NVDEC** (`h264_nvenc`, `hevc_nvenc`, `-hwaccel cuda`): detected at runtime with a real test encode and used only if that test passes,
   otherwise x264/x265 on the CPU.
 * **Cloudflare Quick Tunnel** (cloudflared 2026.12.0 was downloaded and launched, but trycloudflare.com is unreachable from the sandbox), including
@@ -100,3 +119,7 @@ logout invalidates the session.
 * **Google Drive mount** (`google.colab` is not available outside Colab). Drive logic was tested with a local folder.
 * **Colab's own FFmpeg build** (Ubuntu 22.04 ships 4.4.x). The notebook checks it for vidstab/x264/x265/NVENC and downloads a static build if anything is missing.
   The static-build download path was not executed here.
+* **Real AI models for the new tools:** SAM 2.1 tracking quality/speed and Whisper large-v3-turbo transcription (Hugging Face blocked here).
+  Step 10 runs both on your runtime.
+* **MiniMax-H3 video generation:** the ~55 GB model download, RAM/VRAM fit on an A100, and generation speed/quality. Only the ComfyUI
+  install, node registration and the login proxy were verified.

@@ -6,13 +6,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const DEFAULTS = {
-  speed: 1, fps: "60", resolution: "original", stabilization: "off", interpolation: true, rife_model: "4.25",
+  speed: 1, speed_mode: "constant", smart_detect: "audio", smart_sensitivity: "normal", smart_active_speed: 1,
+  smart_idle_speed: 8, smart_ramp: 0.4, smart_mute_above: 3, fps: "60", resolution: "original", stabilization: "off", interpolation: true, rife_model: "4.25",
   rife_scale: "auto", scene_detect: true, scene_sensitivity: "normal", motion_blur: true, shutter: 0.5,
   upscale_ai: true, upscale_model: "general", ai_detail: 0.8, ai_denoise: 0.5, denoise: "off", sharpen: 0,
   stab_border: "zoom", stab_max_crop: 12, stab_tripod: false, stab_engine: "gpu", codec: "h264", quality: "high", encoder: "auto",
   audio: "keep", hdr: "keep", trim_start: 0, trim_end: 0, output_name: "", save_to_drive: false,
 };
-const S = { status: null, media: [], sel: null, job: null, jobLogN: 0, upload: null, planTimer: null, lastPlan: null };
+const S = { status: null, media: [], sel: null, job: null, jobLogN: 0, upload: null, planTimer: null, lastPlan: null,
+  tool: "enhance", transcripts: {}, capStyle: "pop", points: [], trkEffect: "follow" };
 
 /* ------------------------------------------------------------------ API */
 async function api(path, opts = {}) {
@@ -65,6 +67,9 @@ async function refreshStatus() {
     $("#driveBtn").classList.toggle("hidden", !st.drive_in);
     $("#driveSaveField").classList.toggle("hidden", !st.drive_out);
     fillModelSelects(st);
+    const gen = $("#genBtn"); if (st.comfy && st.comfy.url) { gen.href = st.comfy.url; gen.classList.remove("hidden"); } else gen.classList.add("hidden");
+    $("#comfyBtn").classList.toggle("hidden", !(st.comfy && st.comfy.enabled));
+    fillToolSelects(st);
     if (busy && st.running_job && (!S.job || S.job.id !== st.running_job)) attachJob(st.running_job);
   } catch (e) { /* ignore transient errors */ }
 }
@@ -90,6 +95,10 @@ function getSettings() {
   const blur = $("#optBlur").value === "on", scene = $("#optScene").value;
   return {
     speed: parseFloat(chipValue("#speedSet", "#speedCustom") || 1),
+    speed_mode: chipValue("#speedModeSet") || "constant", smart_detect: $("#optSmartDetect").value,
+    smart_sensitivity: $("#optSmartSens").value, smart_active_speed: parseFloat($("#optSmartActive").value),
+    smart_idle_speed: parseFloat($("#optSmartIdle").value), smart_ramp: parseFloat($("#optSmartRamp").value),
+    smart_mute_above: parseFloat($("#optSmartMute").value),
     fps: chipValue("#fpsSet", "#fpsCustom") || "60",
     resolution: chipValue("#resSet"), stabilization: chipValue("#stabSet"),
     interpolation: $("#optInterp").checked, rife_model: $("#optRifeModel").value || "4.25", rife_scale: $("#optRifeScale").value,
@@ -112,6 +121,10 @@ function setChip(setId, customId, v) {
 }
 function applySettings(s) {
   setChip("#speedSet", "#speedCustom", s.speed); setChip("#fpsSet", "#fpsCustom", s.fps);
+  setChip("#speedModeSet", null, s.speed_mode || "constant");
+  $("#optSmartDetect").value = s.smart_detect; $("#optSmartSens").value = s.smart_sensitivity;
+  $("#optSmartActive").value = String(s.smart_active_speed); $("#optSmartIdle").value = String(s.smart_idle_speed);
+  $("#optSmartRamp").value = s.smart_ramp; $("#optSmartMute").value = String(s.smart_mute_above);
   setChip("#resSet", null, s.resolution); setChip("#stabSet", null, s.stabilization);
   $("#optInterp").checked = !!s.interpolation; if ($("#optRifeModel").options.length) $("#optRifeModel").value = s.rife_model;
   $("#optRifeScale").value = s.rife_scale; $("#optScene").value = s.scene_detect ? s.scene_sensitivity : "off";
@@ -126,7 +139,10 @@ function applySettings(s) {
 }
 function syncLabels() {
   const s = getSettings();
-  $("#speedVal").textContent = `${+s.speed}×`;
+  const smart = s.speed_mode === "smart";
+  $("#speedVal").textContent = smart ? `auto ${s.smart_active_speed}×/${s.smart_idle_speed}×` : `${+s.speed}×`;
+  $("#smartBox").classList.toggle("hidden", !smart); $("#constSpeedBox").classList.toggle("hidden", smart);
+  $("#rampOut").textContent = `${(+s.smart_ramp).toFixed(1)}s`;
   $("#fpsVal").textContent = s.fps === "source" ? "source fps" : `${fmtFps(s.fps)} fps`;
   $("#detailOut").textContent = (+s.ai_detail).toFixed(2); $("#aidnOut").textContent = (+s.ai_denoise).toFixed(2);
   $("#sharpOut").textContent = (+s.sharpen).toFixed(1); $("#shutterOut").textContent = (+s.shutter).toFixed(2);
@@ -149,7 +165,8 @@ function wireChips(setId, customId) {
   }
 }
 wireChips("#speedSet", "#speedCustom"); wireChips("#fpsSet", "#fpsCustom"); wireChips("#resSet"); wireChips("#stabSet");
-$$("#side input, #side select").forEach((el) => { if (!el.closest(".chipset") && el.id !== "fileInput") el.addEventListener(el.type === "range" || el.type === "text" || el.type === "number" ? "input" : "change", onSettingsChanged); });
+wireChips("#speedModeSet");
+$$("#side input, #side select").forEach((el) => { if (!el.closest(".chipset") && el.id !== "fileInput" && !el.closest('[data-tool="captions"],[data-tool="track"]')) el.addEventListener(el.type === "range" || el.type === "text" || el.type === "number" ? "input" : "change", onSettingsChanged); });
 $("#resetBtn").addEventListener("click", () => { applySettings(DEFAULTS); onSettingsChanged(); toast("Settings reset"); });
 
 /* ------------------------------------------------------------------ Plan */
@@ -167,19 +184,20 @@ async function updatePlan() {
   }
 }
 function renderPlan(p, m) {
-  $("#pDur").textContent = `${fmtDur(p.src_duration)} → ${fmtDur(p.out_duration)}`;
+  $("#pDur").textContent = `${fmtDur(p.src_duration)} → ${p.smart ? "~" : ""}${fmtDur(p.out_duration)}`;
   $("#pFrames").textContent = `${p.src_frames} → ${p.out_frames}`;
   $("#pFps").textContent = `${fmtFps(p.src_fps)} → ${fmtFps(p.target_fps)}`;
-  $("#pAi").textContent = p.temporal === "rife" ? `${p.ai_frames}` : p.temporal === "blend" ? "blend" : "0";
+  $("#pAi").textContent = p.temporal === "rife" ? `${p.ai_frames}` : p.temporal === "blend" ? "blend" : p.smart ? "auto" : "0";
   $("#pRes").textContent = `${p.width}×${p.height}`;
   const how = {
     rife: `<em>RIFE AI</em> generates ${p.ai_frames} of ${p.out_frames} frames (${p.step < 1 ? `${fmtFps(1 / p.step)}× temporal density` : "fractional sampling"})`,
     blend: `fast-forward: each output frame <em>blends ~${Math.max(1, Math.round(p.step * getSettings().shutter))} real frames</em> (motion blur, conventional)`,
     passthrough: `every output frame is a <em>real source frame</em> – no interpolation needed`,
     decimate: `every ${fmtFps(p.step)}th source frame is used (no blur)`,
+    smart: `<em>smart speed</em>: active parts ${getSettings().smart_active_speed}×, boring parts ${getSettings().smart_idle_speed}× with smooth ramps (decided by the analysis)`,
     nearest: `in-between frames are <em>repeated</em> (AI interpolation off)`,
   }[p.temporal];
-  const parts = [`Speed <em>${+p.speed}×</em>: ${how}.`];
+  const parts = [p.smart ? `${how}.` : `Speed <em>${+p.speed}×</em>: ${how}.`];
   if (p.stabilization !== "off") parts.push(`Stabilisation <em>${p.stabilization}</em> (${p.stab_engine === "vidstab" ? "classic vidstab, CPU" : "fast, GPU warp"}).`);
   if (p.upscale) parts.push(p.ai_upscale ? `Upscale with <em>Real-ESRGAN</em> ${p.upscale_first ? "before" : "after"} interpolation.` : "Upscale with Lanczos (conventional).");
   if (p.downscale) parts.push("Downscale with Lanczos.");
@@ -222,7 +240,7 @@ $("#mediaList").addEventListener("click", async (e) => {
     return;
   }
   const card = e.target.closest(".media"); if (!card) return;
-  S.sel = card.dataset.id; renderMedia(); showPane("preview");
+  S.sel = card.dataset.id; renderMedia(); onMediaChangedForTools(); showPane(S.tool === "enhance" ? "preview" : "settings");
 });
 let _origShown = null;
 function renderOriginal() {
@@ -340,6 +358,157 @@ $("#driveList").addEventListener("click", async (e) => {
   catch (err) { toast(err.message, true); }
 });
 
+/* ------------------------------------------------------------------ Generated videos (ComfyUI) */
+$("#comfyBtn").addEventListener("click", async () => {
+  const box = $("#comfyList");
+  if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+  try {
+    const d = await api("/api/comfy");
+    box.innerHTML = d.files.length ? d.files.map((f) => `<div class="drive-item" data-cname="${esc(f.name)}"><span>${esc(f.name)}</span><span>${fmtBytes(f.size)}</span></div>`).join("")
+      : `<div class="drive-item"><span class="muted">No generated videos yet: open ✦ Generate</span></div>`;
+    box.classList.remove("hidden");
+  } catch (err) { toast(err.message, true); }
+});
+$("#comfyList").addEventListener("click", async (e) => {
+  const it = e.target.closest("[data-cname]"); if (!it) return;
+  try { const m = await api("/api/comfy/import", { method: "POST", body: { name: it.dataset.cname } }); S.sel = m.id; $("#comfyList").classList.add("hidden"); toast("Imported"); refreshMedia(); }
+  catch (err) { toast(err.message, true); }
+});
+
+/* ------------------------------------------------------------------ Tools: tabs */
+function setTool(t) {
+  S.tool = t;
+  $$("#toolTabs button").forEach((b) => b.classList.toggle("on", b.dataset.tool === t));
+  $$(".tool-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.tool !== t));
+  $("#planCard").classList.toggle("hidden", t !== "enhance");
+  onMediaChangedForTools();
+}
+$("#toolTabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setTool(b.dataset.tool); });
+function fillToolSelects(st) {
+  const cm = $("#capModel");
+  if (!cm.options.length && st.asr_models) for (const [k, v] of Object.entries(st.asr_models)) cm.add(new Option(v, k));
+  const tm = $("#trkModel");
+  if (!tm.options.length && st.sam_models) for (const [k, v] of Object.entries(st.sam_models)) tm.add(new Option(v, k, false, k === "base"));
+  if (!$("#capStyles").children.length && st.caption_styles) {
+    $("#capStyles").innerHTML = Object.entries(st.caption_styles).map(([k, v]) =>
+      `<div class="style-card ${k === S.capStyle ? "on" : ""}" data-style="${k}">${k === "impact" || k === "hormozi" ? "THE <span class=hl>BEST</span>" : k === "minimal" ? "The best day" : "the <span class=hl>best</span> day"}<small>${esc(v)}</small></div>`).join("");
+  }
+}
+$("#capStyles").addEventListener("click", (e) => { const c = e.target.closest("[data-style]"); if (!c) return; S.capStyle = c.dataset.style; $$("#capStyles .style-card").forEach((x) => x.classList.toggle("on", x === c)); });
+function onMediaChangedForTools() {
+  const m = S.media.find((x) => x.id === S.sel);
+  if (S.tool === "track") trkLoadMedia(m);
+  if (S.tool === "captions") {
+    const t = m && S.transcripts[m.id];
+    $("#capEditor").classList.toggle("hidden", !t);
+    if (t) renderCapList(t);
+    $("#capTranscribe").disabled = !(m && m.state === "ready");
+    $("#capTranscribe").textContent = t ? "① Transcribe again" : "① Transcribe";
+  }
+}
+
+/* ------------------------------------------------------------------ Tools: captions */
+$("#capTranscribe").addEventListener("click", async () => {
+  const m = S.media.find((x) => x.id === S.sel); if (!m) return toast("Select a video first", true);
+  try {
+    const j = await api("/api/tools/transcribe", { method: "POST", body: { media_id: m.id, model: $("#capModel").value, language: $("#capLang").value } });
+    toast("Transcribing…"); attachJob(j.id); showPane("output");
+  } catch (err) { toast(err.message, true); }
+});
+async function loadTranscript(jid, mid) {
+  try {
+    const t = await api(`/api/jobs/${jid}/transcript`);
+    S.transcripts[mid] = { job: jid, ...t };
+    if (S.sel !== mid) { S.sel = mid; renderMedia(); }
+    setTool("captions"); toast("Transcript ready: check the text, then add the captions");
+  } catch (err) { toast(err.message, true); }
+}
+function renderCapList(t) {
+  $("#capInfo").textContent = `${t.words} words · ${t.language}`;
+  $("#capList").innerHTML = t.groups.map((g, i) => `<div class="cap-item"><span>${fmtTc(g.start)}</span><textarea rows="1" data-i="${i}">${esc(g.text)}</textarea></div>`).join("");
+}
+function fmtTc(s) { const m = Math.floor(s / 60); return `${m}:${(s - m * 60).toFixed(1).padStart(4, "0")}`; }
+function renderTranscriptResult(j) {
+  const t = j.result && j.result.transcript;
+  $("#result").innerHTML = `<div class="row"><b>Transcript ready</b><span class="muted">${t ? t.words.length : 0} words · ${t ? t.language : ""}</span></div>
+    <p class="muted">Open the <b>Captions</b> tab to fix any words, pick a style and add the captions.</p>
+    <div class="result-actions"><a class="btn ghost" href="/api/jobs/${j.id}/download" download>⬇ Transcript (.json)</a></div>`;
+}
+$("#capSize").addEventListener("input", () => ($("#capSizeOut").textContent = `${(+$("#capSize").value).toFixed(1)}×`));
+$("#capBurn").addEventListener("click", async () => {
+  const m = S.media.find((x) => x.id === S.sel); const t = m && S.transcripts[m.id];
+  if (!t) return toast("Transcribe this video first", true);
+  const texts = $$("#capList textarea").map((x) => x.value);
+  try {
+    const j = await api("/api/tools/captions", { method: "POST", body: { media_id: m.id, transcript_job: t.job, texts, style: S.capStyle,
+      position: $("#capPos").value, size: parseFloat($("#capSize").value), highlight: $("#capColor").value.toUpperCase() } });
+    toast("Adding captions…"); attachJob(j.id); showPane("output");
+  } catch (err) { toast(err.message, true); }
+});
+
+/* ------------------------------------------------------------------ Tools: tracking */
+let _trkTimer = null;
+function trkLoadMedia(m) {
+  const img = $("#trkImg"), empty = $("#trkEmpty");
+  if (!m || !m.meta) { img.removeAttribute("src"); empty.classList.remove("hidden"); empty.textContent = "Select a video first"; return; }
+  const r = $("#trkTime"); r.max = Math.max(0, m.meta.duration - 0.05).toFixed(2);
+  if (S._trkMedia !== m.id) { S._trkMedia = m.id; S.points = []; r.value = 0; }
+  trkFrame();
+}
+function trkFrame() {
+  const m = S.media.find((x) => x.id === S.sel); if (!m) return;
+  const t = parseFloat($("#trkTime").value) || 0; $("#trkTimeOut").textContent = `${t.toFixed(1)}s`;
+  $("#trkEmpty").classList.add("hidden");
+  $("#trkImg").src = `/api/media/${m.id}/frame?t=${t.toFixed(2)}`; renderDots();
+}
+$("#trkTime").addEventListener("input", () => { S.points = []; renderDots(); clearTimeout(_trkTimer); _trkTimer = setTimeout(trkFrame, 200); $("#trkTimeOut").textContent = `${(+$("#trkTime").value).toFixed(1)}s`; });
+function imgBox() {
+  const img = $("#trkImg"), r = img.getBoundingClientRect(); const iw = img.naturalWidth || 16, ih = img.naturalHeight || 9;
+  const sc = Math.min(r.width / iw, r.height / ih); const w = iw * sc, h = ih * sc;
+  return { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h, r };
+}
+function addPoint(ev, label) {
+  const b = imgBox(); const x = (ev.clientX - b.x) / b.w, y = (ev.clientY - b.y) / b.h;
+  if (x < 0 || x > 1 || y < 0 || y > 1 || !$("#trkImg").src) return;
+  if (S.points.length >= 8) S.points.shift();
+  S.points.push([x, y, label]); renderDots();
+}
+function renderDots() {
+  const b = $("#trkImg").src ? imgBox() : null; const box = $("#trkDots");
+  if (!b) { box.innerHTML = ""; return; }
+  const off = { x: b.x - b.r.left, y: b.y - b.r.top };
+  box.innerHTML = S.points.map(([x, y, l]) => `<i class="dot-pt ${l ? "" : "neg"}" data-x="${off.x + x * b.w}" data-y="${off.y + y * b.h}"></i>`).join("");
+  $$("#trkDots .dot-pt").forEach((d) => { d.style.left = `${d.dataset.x}px`; d.style.top = `${d.dataset.y}px`; });
+}
+let _lp = null, _lpFired = false;
+$("#trkPick").addEventListener("pointerdown", (e) => { _lpFired = false; clearTimeout(_lp); _lp = setTimeout(() => { _lpFired = true; addPoint(e, 0); }, 550); });
+$("#trkPick").addEventListener("pointerup", (e) => { clearTimeout(_lp); if (!_lpFired && e.button === 0) addPoint(e, 1); });
+$("#trkPick").addEventListener("pointerleave", () => clearTimeout(_lp));
+$("#trkPick").addEventListener("contextmenu", (e) => { e.preventDefault(); clearTimeout(_lp); if (!_lpFired) addPoint(e, 0); _lpFired = true; });
+$("#trkImg").addEventListener("load", renderDots);
+window.addEventListener("resize", renderDots);
+$("#trkClear").addEventListener("click", () => { S.points = []; renderDots(); });
+$("#trkEffect").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return; S.trkEffect = b.dataset.v;
+  $$("#trkEffect button").forEach((x) => x.classList.toggle("on", x === b)); trkOpts();
+});
+function trkOpts() { $$(".trk-o").forEach((el) => el.classList.toggle("off", !el.dataset.e.split(",").includes(S.trkEffect))); }
+trkOpts();
+for (const [id, out, fmt] of [["#trkZoom", "#trkZoomOut", (v) => `${(+v).toFixed(1)}×`], ["#trkSmooth", "#trkSmoothOut", (v) => `${(+v).toFixed(1)}s`], ["#trkCrop", "#trkCropOut", (v) => `${v}%`]])
+  $(id).addEventListener("input", () => ($(out).textContent = fmt($(id).value)));
+$("#trkStart").addEventListener("click", async () => {
+  const m = S.media.find((x) => x.id === S.sel); if (!m) return toast("Select a video first", true);
+  if (!S.points.some((p) => p[2])) return toast("Tap the subject on the frame first", true);
+  if (S.trkEffect === "label" && !$("#trkText").value.trim()) return toast("Type the label text", true);
+  try {
+    const j = await api("/api/tools/track", { method: "POST", body: { media_id: m.id, time: parseFloat($("#trkTime").value) || 0, points: S.points,
+      effect: S.trkEffect, model: $("#trkModel").value, stride: parseInt($("#trkStride").value), aspect: $("#trkAspect").value,
+      zoom: parseFloat($("#trkZoom").value), smooth: parseFloat($("#trkSmooth").value), max_crop: parseFloat($("#trkCrop").value),
+      blur_target: $("#trkBlurTarget").value, blur_style: $("#trkBlurStyle").value, text: $("#trkText").value, color: $("#trkColor").value } });
+    toast("Tracking started"); attachJob(j.id); showPane("output");
+  } catch (err) { toast(err.message, true); }
+});
+
 /* ------------------------------------------------------------------ Jobs */
 async function startJob(preview) {
   const m = S.media.find((x) => x.id === S.sel); if (!m) return;
@@ -367,7 +536,7 @@ async function pollJob() {
   try {
     const j = await api(`/api/jobs/${id}?since=${S.jobLogN}`);
     if (!S.job || S.job.id !== id) return;
-    j._mediaSynced = S.job._mediaSynced; S.job = j; renderJob(j);
+    j._mediaSynced = S.job._mediaSynced; j._tLoaded = S.job._tLoaded; S.job = j; renderJob(j);
     if (j.status === "queued" || j.status === "running") setTimeout(pollJob, 1000);
     else { refreshHistory(); refreshStatus(); }
   } catch (e) { setTimeout(pollJob, 3000); }
@@ -403,7 +572,11 @@ function renderJob(j) {
     S.job._mediaSynced = true;
     if (S.sel !== j.media_id) { S.sel = j.media_id; renderMedia(); }
   }
-  if (j.status === "done") { renderResult(j); setTab("result"); }
+  if (j.status === "done") {
+    if (j.type === "transcribe") { renderTranscriptResult(j); if (!S.job._tLoaded) { S.job._tLoaded = true; loadTranscript(j.id, j.media_id); } }
+    else renderResult(j);
+    setTab("result");
+  }
 }
 function renderResult(j) {
   const r = j.result || {}, v = r.validation || {}, p = j.plan || {};
@@ -422,8 +595,11 @@ function renderResult(j) {
     <div class="result-actions">
       <a class="btn primary" href="/api/jobs/${j.id}/download" download>⬇ Download (${fmtBytes(v.size_bytes)})</a>
       ${drive ? `<button class="btn ghost" id="toDrive">${j.saved_to_drive ? "Saved to Drive ✓" : "Save to Google Drive"}</button>` : ""}
+      <button class="btn ghost" id="toSource" title="Use this result as a new source, e.g. to add captions or track a subject">↺ Use as source</button>
+      ${Object.keys(j.files || {}).map((k) => `<a class="btn ghost" href="/api/jobs/${j.id}/file/${k}" download>⬇ .${k}</a>`).join("")}
       <button class="btn ghost" id="showLog">View log</button>
     </div>`;
+  $("#toSource").onclick = async () => { try { const m = await api(`/api/jobs/${j.id}/to_media`, { method: "POST" }); S.sel = m.id; toast("Added to your sources"); refreshMedia(); } catch (err) { toast(err.message, true); } };
   $("#showLog").onclick = () => setTab("log");
   const td = $("#toDrive");
   if (td) td.onclick = async () => { td.disabled = true; try { const d = await api(`/api/jobs/${j.id}/drive`, { method: "POST" }); td.textContent = "Saved to Drive ✓"; toast(`Saved to ${d.path}`); } catch (err) { toast(err.message, true); td.disabled = false; } };
@@ -434,7 +610,8 @@ async function refreshHistory() {
     const { jobs } = await api("/api/jobs");
     $("#history").innerHTML = jobs.length ? jobs.map((j) => {
       const p = j.plan || {};
-      return `<div class="job" data-id="${j.id}"><div class="nm">${esc(j.output_name)}</div><span class="st ${j.status}">${j.status}</span>
+      const tt = { transcribe: "transcript · ", captions: "captions · ", track: "track · " }[j.type] || "";
+      return `<div class="job" data-id="${j.id}"><div class="nm">${tt}${esc(j.output_name)}</div><span class="st ${j.status}">${j.status}</span>
         <div class="mt">${esc(j.media_name)} · ${+p.speed}× · ${fmtFps(p.target_fps)} fps · ${p.width}×${p.height} · ${new Date(j.created * 1000).toLocaleTimeString()}
         ${j.status !== "running" && j.status !== "queued" ? ` · <button class="link" data-jdel="${j.id}">delete</button>` : ""}</div></div>`;
     }).join("") : `<p class="muted">No jobs yet.</p>`;

@@ -41,18 +41,26 @@ The web app runs on this Colab runtime and is published through a temporary **Cl
 | Stabilisation off/light/medium/strong/auto | **Fast engine**: motion tracking on 640 px frames (OpenCV) + per-frame warp on the **GPU**, exact border-free zoom; classic **libvidstab** optional | ❌ image-based, labelled |
 | Denoise / sharpen | ffmpeg `hqdn3d` / `unsharp` | ❌ conventional, labelled |
 | Audio | ffmpeg `atempo` (keeps pitch) or tape-style, sample-accurate alignment | – |
+| Smart speed (speed up the boring parts, keep the action) | **auto-editor** sound/motion analysis + camera-compensated action detection, smooth ramps | conventional analysis |
+| CapCut-style captions (word-by-word highlight) | **Whisper large-v3-turbo** (faster-whisper) word timestamps → animated ASS → burned in, editable text, SRT export | ✅ AI |
+| Tracking: follow (auto 9:16 reframe), lock, blur, label | **SAM 2.1** (transformers, streaming, bounded memory) + GPU rendering | ✅ AI |
+| Video generation (optional) | **ComfyUI + MiniMax-H3** with the **Turbo LoRA** (4–8 steps), behind its own password-protected link | ✅ AI |
 | Encoding | NVENC (L4) or x264/x265 (A100 has **no** NVENC) | – |
 
 ### How to use
 1. **Runtime → Change runtime type → GPU (L4 or A100)**.
 2. **Runtime → Run all** (or run the cells one by one). Google Drive asks for permission if you enabled it.
-3. Open the **https://…trycloudflare.com** link printed by step 10 and sign in with the printed username/password.
-4. Keep this Colab tab open while you work. When you are done, tick **STOP_STUDIO** in **step 12** and run it.
-   ("Run all" is safe: step 12 does nothing unless that box is ticked.)
+3. Open the **https://…trycloudflare.com** link printed by step 11 and sign in with the printed username/password.
+4. Keep this Colab tab open while you work. When you are done, tick **STOP_STUDIO** in **step 13** and run it.
+   ("Run all" is safe: step 13 does nothing unless that box is ticked.)
+
+**Video generation** (MiniMax-H3 + Turbo LoRA in ComfyUI) is off by default: it downloads ~55 GB and needs ~50 GB of RAM, so
+use an **A100** runtime and tick `ENABLE_VIDEO_GENERATION` in step 1. It gets its own link (same login), and generated clips can be
+imported into the studio for speed, stabilisation, tracking and captions.
 
 ⚠️ **Security:** the link is public: anyone who has it can reach the *login page*. The app is password-protected (random password, rate-limited login),
 binds only to `127.0.0.1`, and only exposes the two Drive folders you configure. You can add Cloudflare's e-mail PIN lock in step 1 for a second layer.
-Quick Tunnel URLs are **temporary**: a new one is created every time step 10 runs and it dies with the runtime.
+Quick Tunnel URLs are **temporary**: a new one is created every time step 11 runs and it dies with the runtime.
 
 📦 **Large files:** uploads go in resumable chunks (each under Cloudflare's ~100 MB request limit), so multi-GB uploads work but depend on your
 upload speed. For very big files, put them in **Google Drive → MyDrive/VideoStudio/input** and import them from the app.
@@ -61,7 +69,7 @@ upload speed. For very big files, put them in **Google Drive → MyDrive/VideoSt
 # ======================================================================= 1. settings
 code(r'''
 #@title 1 · Settings { display-mode: "form" }
-#@markdown **Login.** Leave the password empty to generate a strong random one (recommended). It is shown in step 10.
+#@markdown **Login.** Leave the password empty to generate a strong random one (recommended). It is shown in step 11.
 USERNAME = "studio"  #@param {type:"string"}
 PASSWORD = ""  #@param {type:"string"}
 #@markdown **Google Drive** (for big videos and to keep results). Only `MyDrive/<folder>/input` and `/output` are visible to the app.
@@ -73,6 +81,9 @@ CLOUDFLARE_ALLOWED_EMAILS = ""  #@param {type:"string"}
 MAX_UPLOAD_GB = 20  #@param {type:"number"}
 MAX_VIDEO_MINUTES = 60  #@param {type:"number"}
 RUN_SELF_TEST = True  #@param {type:"boolean"}
+#@markdown **Video generation** (ComfyUI + MiniMax-H3 + Turbo LoRA): ~55 GB download, needs an **A100** (≈50 GB RAM).
+ENABLE_VIDEO_GENERATION = False  #@param {type:"boolean"}
+H3_TURBO_LORA = "minimax_h3_turbo_v4_step600_ema.safetensors"  #@param ["minimax_h3_turbo_v4_step600_ema.safetensors", "minimax_h3_turbo_4step_ema_ckpt850.safetensors", "minimax_h3_turbo_v4_step600.safetensors"]
 
 import os, re, json, secrets, stat
 
@@ -107,7 +118,8 @@ os.environ.update({
     "STUDIO_MAX_UPLOAD_GB": str(MAX_UPLOAD_GB), "STUDIO_MAX_DURATION_MIN": str(MAX_VIDEO_MINUTES),
 })
 print("✅ Settings saved. Working folder:", ROOT)
-print("   Login user:", USERNAME, "| password:", "your own" if PASSWORD else "random (shown in step 10)")
+print("   Login user:", USERNAME, "| password:", "your own" if PASSWORD else "random (shown in step 11)")
+print("   Video generation:", "ON (step 7 installs ComfyUI + MiniMax-H3)" if ENABLE_VIDEO_GENERATION else "off")
 print("   Cloudflare e-mail lock:", ", ".join(EMAILS) if EMAILS else "off")
 ''')
 
@@ -151,15 +163,24 @@ else:
 # ======================================================================= 3. deps
 md(r"""## 3 · Dependencies
 Installs only what is missing: `spandrel` (loads Real-ESRGAN weights without the outdated `basicsr` package), `fastapi`/`uvicorn`
-(web server), OpenCV, and the `cloudflared` binary. PyTorch, CUDA and NumPy from the Colab image are used as they are, so nothing gets reinstalled.
+(web server), OpenCV, `auto-editor` (smart speed analysis), `faster-whisper` (captions), a recent `transformers` (SAM 2.1 tracking),
+`aiohttp`, and the `cloudflared` binary. PyTorch, CUDA and NumPy from the Colab image are used as they are, so nothing gets reinstalled.
 """)
 code(r'''
 #@title 3 · Install missing dependencies
 import importlib.util, subprocess, sys, os, urllib.request
 
 REQ = {"spandrel": "spandrel>=0.4,<0.5", "fastapi": "fastapi>=0.110", "uvicorn": "uvicorn>=0.29",
-       "cv2": "opencv-python-headless", "requests": "requests"}
+       "cv2": "opencv-python-headless", "requests": "requests", "faster_whisper": "faster-whisper>=1.1",
+       "aiohttp": "aiohttp", "huggingface_hub": "huggingface_hub", "psutil": "psutil"}
 missing = [spec for mod, spec in REQ.items() if importlib.util.find_spec(mod) is None]
+import shutil as _sh
+if not _sh.which("auto-editor"):
+    missing.append("auto-editor")
+try:
+    from transformers import Sam2VideoModel  # noqa: F401  (SAM 2 video tracking, transformers >= 4.57)
+except Exception:
+    missing.append("transformers>=4.57")
 if missing:
     print("Installing:", ", ".join(missing))
     r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], capture_output=True, text=True)
@@ -167,9 +188,11 @@ if missing:
         print(r.stdout[-2000:], r.stderr[-2000:]); raise RuntimeError("pip install failed (see above)")
 else:
     print("All Python packages already present: nothing to install.")
-import spandrel, fastapi, uvicorn, cv2, numpy, torch
+import spandrel, fastapi, uvicorn, cv2, numpy, torch, transformers, faster_whisper
 print(f"spandrel {spandrel.__version__} | fastapi {fastapi.__version__} | uvicorn {uvicorn.__version__} | "
       f"opencv {cv2.__version__} | numpy {numpy.__version__} | torch {torch.__version__}")
+print(f"transformers {transformers.__version__} | faster-whisper {faster_whisper.__version__} | "
+      f"auto-editor {subprocess.run(['auto-editor', '--version'], capture_output=True, text=True).stdout.strip()}")
 
 CLOUDFLARED = f"{BIN}/cloudflared"
 if not os.path.isfile(CLOUDFLARED):
@@ -251,6 +274,16 @@ for rel, urls, digest, zip_fallback in MODEL_FILES:
             print(f"✗ fallback failed: {e}")
     if not ok:
         problems.append(rel)
+# Caption fonts (Google Fonts, SIL OFL)
+os.makedirs(f"{MODELS}/fonts", exist_ok=True)
+for fn, url in (("Poppins-ExtraBold.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-ExtraBold.ttf"),
+                ("Poppins-Black.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Black.ttf"),
+                ("Anton-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/Anton-Regular.ttf")):
+    if not os.path.isfile(f"{MODELS}/fonts/{fn}"):
+        try: fetch(url, f"{MODELS}/fonts/{fn}")
+        except Exception as e: print("font", fn, "failed:", e)
+print("✓ caption fonts")
+print("ℹ️ Whisper (captions) and SAM 2.1 (tracking) download automatically from Hugging Face the first time they are used.")
 if problems:
     print("\n⚠️ Missing models:", problems, "→ the related features will be disabled. Re-run this cell to retry.")
 else:
@@ -342,7 +375,89 @@ else:
 ''')
 
 # ======================================================================= 7/8. code
-md(r"""## 7 · Processing engine
+md(r"""## 7 · Video generation (optional): ComfyUI + MiniMax-H3 + Turbo LoRA
+Runs only when `ENABLE_VIDEO_GENERATION` is ticked in step 1. Installs ComfyUI in its **own virtual environment** (it reuses Colab's
+PyTorch, but its other packages can't clash with the studio's), adds the
+[MiniMax-H3 Turbo LoRA nodes](https://github.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo) (pinned to a reviewed commit), downloads the models
+from Hugging Face and adds a ready-to-use workflow (*Cloud Video Studio · MiniMax-H3 Turbo*) to ComfyUI's workflow list.
+
+| file | size |
+|---|---|
+| `minimax_h3_fl2va_pruned_int8_convrot` (diffusion model) | 21.0 GB |
+| `qwen3vl_32b_minimax_h3_int8_convrot` (text encoder) | 27.1 GB |
+| video VAE fp16 + audio VAE | 5.8 GB |
+| Turbo LoRA (larryvrh/MiniMax-H3-Turbo-Lora, Apache-2.0) | 0.74 GB |
+
+MiniMax-H3 weights are under the *MiniMax H3 Community License* (not OSI open source; read it before commercial use).
+""")
+code(r'''
+#@title 7 · Install ComfyUI + MiniMax-H3 (only if enabled in step 1)
+import os, subprocess, sys, json, shutil
+COMFY, COMFY_VENV = f"{ROOT}/ComfyUI", f"{ROOT}/comfy-venv"
+TURBO_NODE_COMMIT = "4274783"
+os.environ.pop("STUDIO_COMFY_OUT", None)
+
+def _sh(cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode:
+        print(r.stdout[-2000:], r.stderr[-3000:]); raise RuntimeError("failed: " + " ".join(cmd[:4]))
+    return r
+
+if not ENABLE_VIDEO_GENERATION:
+    print("Video generation is off (tick ENABLE_VIDEO_GENERATION in step 1 to enable it).")
+else:
+    import psutil, torch
+    ram = psutil.virtual_memory().total / 1024**3
+    vram = torch.cuda.get_device_properties(0).total_memory / 1024**3 if torch.cuda.is_available() else 0
+    free = shutil.disk_usage(ROOT).free / 1024**3
+    print(f"RAM {ram:.0f} GB · VRAM {vram:.0f} GB · free disk {free:.0f} GB")
+    if ram < 60:
+        print("⚠️ Less than 60 GB RAM: MiniMax-H3 may run out of memory. An A100 runtime (≈83 GB RAM) is recommended.")
+    have = os.path.isfile(f"{COMFY}/models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
+    if free < 70 and not have:
+        raise RuntimeError("Need ~70 GB of free disk for the models.")
+    if not os.path.isdir(COMFY):
+        print("Cloning ComfyUI…"); _sh(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI", COMFY])
+    if not os.path.isfile(f"{COMFY_VENV}/bin/python"):
+        print("Creating ComfyUI environment (reuses Colab's PyTorch)…")
+        _sh([sys.executable, "-m", "venv", "--system-site-packages", COMFY_VENV])
+    print("Installing ComfyUI requirements…")
+    _sh([f"{COMFY_VENV}/bin/pip", "install", "-q", "-r", f"{COMFY}/requirements.txt"])
+    node = f"{COMFY}/custom_nodes/ComfyUI-MiniMax-H3-Turbo"
+    if not os.path.isdir(node):
+        _sh(["git", "clone", "https://github.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo", node])
+    _sh(["git", "-C", node, "checkout", "-q", TURBO_NODE_COMMIT])
+    print("Turbo LoRA nodes @", TURBO_NODE_COMMIT)
+    from huggingface_hub import hf_hub_download
+    files = [("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", f"{COMFY}/models"),
+             ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", f"{COMFY}/models"),
+             ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors", f"{COMFY}/models"),
+             ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors", f"{COMFY}/models"),
+             ("larryvrh/MiniMax-H3-Turbo-Lora", H3_TURBO_LORA, f"{COMFY}/models/loras")]
+    for repo, fn, dst in files:
+        target = os.path.join(dst, fn)
+        if os.path.isfile(target):
+            print("✓", os.path.basename(fn)); continue
+        print("⬇", os.path.basename(fn), "…", flush=True)
+        hf_hub_download(repo_id=repo, filename=fn, local_dir=dst)
+        print("✓", os.path.basename(fn))
+    # ready-made workflow: the node's t2v example, switched to the files downloaded above
+    wf = json.load(open(f"{node}/example_workflows/minimax_h3_t2v_turbo.json"))
+    for n in wf["nodes"]:
+        if n["type"] == "UNETLoader":
+            n["widgets_values"][0] = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+        elif n["type"] == "MiniMaxH3TurboLoRA":
+            n["widgets_values"][0] = H3_TURBO_LORA
+        elif n["type"] == "BasicScheduler":
+            n["widgets_values"][1] = 6 if "v4" in H3_TURBO_LORA else 4
+    os.makedirs(f"{COMFY}/user/default/workflows", exist_ok=True)
+    json.dump(wf, open(f"{COMFY}/user/default/workflows/Cloud Video Studio · MiniMax-H3 Turbo.json", "w"))
+    os.makedirs(f"{COMFY}/output", exist_ok=True)
+    os.environ["STUDIO_COMFY_OUT"] = f"{COMFY}/output"
+    print("✅ ComfyUI + MiniMax-H3 Turbo ready. It starts together with the studio in step 11.")
+''')
+
+md(r"""## 8 · Processing engine
 The cell below writes the engine module. Pipeline (streamed through pipes: **no temporary frame folders**, constant RAM/VRAM use even for 4K):
 
 ```
@@ -357,26 +472,31 @@ ffmpeg decode ─(vidstab transform, denoise, colour conversion)─► RGB frame
 Exact fractions are used for all timing, so 2× speed at 60 fps from 30 fps footage gives exactly 300 frames for 10 s → 5 s.
 """)
 code("%%writefile {APP}/studio_engine.py\n" + src("studio_engine.py"))
-md(r"""## 8 · Web app (server + interface)
+md(r"""## 9 · Web app, tools (captions, tracking) and the ComfyUI login gate
 **Why not Gradio?** Gradio 4/5 sends all progress over Server-Sent Events, which **Cloudflare Quick Tunnels do not support**, and a normal
 browser upload is capped at ~100 MB per request by Cloudflare. This app uses simple polling plus resumable chunked uploads, so it works
 reliably through the tunnel. The next cells write the server and the interface (HTML/CSS/JS, no external CDNs).
 """)
+code("%%writefile {APP}/studio_tools.py\n" + src("studio_tools.py"))
+code("%%writefile {APP}/studio_comfy_proxy.py\n" + src("studio_comfy_proxy.py"))
 code("%%writefile {APP}/studio_server.py\n" + src("studio_server.py"))
 code("%%writefile {APP}/static/index.html\n" + src("static/index.html"))
 code("%%writefile {APP}/static/app.css\n" + src("static/app.css"))
 code("%%writefile {APP}/static/app.js\n" + src("static/app.js"))
 code("%%writefile {APP}/static/favicon.svg\n" + src("static/favicon.svg"))
 code("%%writefile {APP}/tests/run_tests.py\n" + src("tests/run_tests.py"))
+code("%%writefile {APP}/tests/test_tools.py\n" + src("tests/test_tools.py"))
 
 # ======================================================================= 9. self-test
-md(r"""## 9 · Self-test on this GPU
+md(r"""## 10 · Self-test on this GPU
 Creates synthetic videos with FFmpeg (white flash + beep every second, a shaky clip, a scene cut, a 10-bit HDR clip) and runs them through
 the real pipeline on **this** GPU. It checks frame count, fps, duration, resolution, **measured** A/V sync (flash vs. beep), stabilisation
-jitter reduction and black borders. Takes about 1–3 minutes. Enable the benchmark to measure 1080p/4K speed.
+jitter reduction and black borders, smart speed, then the tools with the **real models**: SAM 2.1 must track a moving subject
+(IoU check) and Whisper must load and run. Takes about 2–5 minutes (the first run downloads SAM 2.1 and Whisper). Enable the
+benchmark to measure 1080p/4K speed.
 """)
 code(r'''
-#@title 9 · Run self-test
+#@title 10 · Run self-test
 RUN_BENCHMARK = False  #@param {type:"boolean"}
 import subprocess, sys, os, shutil
 def _run_tests(args):
@@ -390,7 +510,15 @@ def _run_tests(args):
     return p.wait()
 if RUN_SELF_TEST:
     rc = _run_tests(["--colab"])
-    print("\n✅ Self-test passed" if rc == 0 else "\n⚠️ Some self-tests failed: see above and the README troubleshooting.")
+    print("\n--- tools (captions, tracking) with the real models ---")
+    p = subprocess.Popen([sys.executable, f"{APP}/tests/test_tools.py", "--real"], cwd=APP,
+                         env=dict(os.environ, STUDIO_TEST_DIR=f"{ROOT}/selftest/tools", PYTHONUNBUFFERED="1"),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in p.stdout:
+        if not (line[:2].isdigit() and line[2:3] == ":") and "deprecated" not in line:
+            print(line, end="")
+    rc2 = p.wait()
+    print("\n✅ Self-test passed" if rc == 0 and rc2 == 0 else "\n⚠️ Some self-tests failed: see above and the README troubleshooting.")
 else:
     print("Self-test skipped (RUN_SELF_TEST is off in step 1).")
 if RUN_BENCHMARK:
@@ -399,13 +527,13 @@ shutil.rmtree(f"{ROOT}/selftest", ignore_errors=True)
 ''')
 
 # ======================================================================= 10. launch
-md(r"""## 10 · Launch the studio + Cloudflare tunnel
+md(r"""## 11 · Launch the studio + Cloudflare tunnel
 Starts the app on `127.0.0.1:7860` (not reachable from outside directly), opens a **Cloudflare Quick Tunnel** to it and prints the public
 HTTPS link and the login, only after checking that the link really reaches the app. Re-running this cell restarts both and gives a
 **new** link (old links then show Cloudflare error 1033).
 """)
 code(r'''
-#@title 10 · Start
+#@title 11 · Start
 import subprocess, sys, os, re, time, json, signal, urllib.request
 from IPython.display import HTML, display
 
@@ -419,7 +547,11 @@ def _stop_previous():
             except Exception: pass
     except Exception: pass
     subprocess.run(["pkill", "-f", f"uvicorn studio_server:app --host 127.0.0.1 --port {PORT}"], capture_output=True)
-    subprocess.run(["pkill", "-f", f"cloudflared tunnel --no-autoupdate --url http://127.0.0.1:{PORT}"], capture_output=True)
+    subprocess.run(["pkill", "-f", "cloudflared tunnel --no-autoupdate"], capture_output=True)
+    subprocess.run(["pkill", "-f", "main.py --listen 127.0.0.1 --port 8188"], capture_output=True)
+    subprocess.run(["pkill", "-f", "studio_comfy_proxy.py"], capture_output=True)
+    try: os.remove(f"{ROOT}/comfy_url.txt")
+    except FileNotFoundError: pass
     time.sleep(1)
 
 def _get(url, timeout=5):
@@ -448,14 +580,14 @@ json.dump({"server": srv.pid}, open(PIDS, "w"))
 URL = None
 print("✓ Web app running on 127.0.0.1:%d (local only)" % PORT)
 
-def _start_tunnel(protocol):
+def _start_tunnel(protocol, port=PORT, log_name="cloudflared.log", health="/healthz"):
     """Start cloudflared and return (process, url) only once Cloudflare reports a registered
     connection AND the public URL actually reaches the app. (cloudflared prints the URL before it is
     connected; if the connection never comes up, Cloudflare shows error 1033.)"""
-    log_path = f"{ROOT}/cloudflared.log"
+    log_path = f"{ROOT}/{log_name}"
     open(log_path, "w").close()
     cmd = [CLOUDFLARED, "tunnel", "--no-autoupdate", "--protocol", protocol, "--edge-ip-version", "auto",
-           "--url", f"http://127.0.0.1:{PORT}"]
+           "--url", f"http://127.0.0.1:{port}"]
     if EMAILS: cmd += ["--allowed-mail", ",".join(EMAILS)]
     p = subprocess.Popen(cmd, stdout=open(log_path, "a"), stderr=subprocess.STDOUT, start_new_session=True)
     url, registered = None, False
@@ -469,7 +601,7 @@ def _start_tunnel(protocol):
     if url and registered:
         print(f"  tunnel connected ({protocol}); checking the public link", end="")
         for _ in range(30):
-            st = _get(url + "/healthz", timeout=8)
+            st = _get(url + health, timeout=8)
             if st is not None and st < 500:   # 200 from the app (or a Cloudflare e-mail login page)
                 print(" ok")
                 return p, url
@@ -491,25 +623,57 @@ if not URL:
                        "Cloudflare sometimes rate-limits Quick Tunnels.")
 json.dump({"server": srv.pid, "tunnel": cf.pid}, open(PIDS, "w"))
 
+# ---- optional: ComfyUI (video generation) behind its own password gate + second tunnel
+GEN_URL = None
+if ENABLE_VIDEO_GENERATION and os.environ.get("STUDIO_COMFY_OUT"):
+    print("Starting ComfyUI (MiniMax-H3)…")
+    import torch
+    comfy = subprocess.Popen([f"{COMFY_VENV}/bin/python", "main.py", "--listen", "127.0.0.1", "--port", "8188",
+                              "--disable-auto-launch"] + ([] if torch.cuda.is_available() else ["--cpu"]), cwd=COMFY, stdout=open(f"{ROOT}/comfy.log", "a"),
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    gate = subprocess.Popen([sys.executable, f"{APP}/studio_comfy_proxy.py", "--port", "7861"], cwd=APP, env=env,
+                            stdout=open(f"{ROOT}/comfy_proxy.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(180):
+        if _get("http://127.0.0.1:8188/system_stats") == 200: break
+        if comfy.poll() is not None: break
+        time.sleep(1)
+    if _get("http://127.0.0.1:8188/system_stats") != 200:
+        print(open(f"{ROOT}/comfy.log").read()[-3000:]); print("⚠️ ComfyUI did not start: video generation unavailable.")
+    else:
+        for proto in ("http2", "quic"):
+            cf2, GEN_URL = _start_tunnel(proto, port=7861, log_name="cloudflared_gen.log", health="/__health")
+            if GEN_URL: break
+        if GEN_URL:
+            open(f"{ROOT}/comfy_url.txt", "w").write(GEN_URL)
+            json.dump({"server": srv.pid, "tunnel": cf.pid, "comfy": comfy.pid, "gate": gate.pid, "tunnel_gen": cf2.pid},
+                      open(PIDS, "w"))
+        else:
+            print("⚠️ The video-generation tunnel did not start; re-run this cell to retry.")
+
 bar = "═" * 64
 print(f"\n{bar}\n  🎬 CLOUD VIDEO STUDIO IS RUNNING\n{bar}")
 print(f"  Link     : {URL}")
 print(f"  Username : {USERNAME}")
 print(f"  Password : {STUDIO_PASSWORD}")
 if EMAILS: print(f"  E-mail PIN lock (Cloudflare): {', '.join(EMAILS)}")
+if GEN_URL: print(f"  Generate : {GEN_URL}   (ComfyUI · MiniMax-H3 Turbo, same login)")
 print(f"{bar}")
 print("  • The link is temporary: it changes every time this cell runs and stops with the runtime.")
 print("  • Anyone with the link can reach the login page: don't post it publicly.")
-print("  • Keep this Colab tab open. Run step 12 when you are done.")
-display(HTML(f'<a href="{URL}" target="_blank" style="font-size:18px;font-weight:600">➜ Open Cloud Video Studio</a>'))
+print("  • Keep this Colab tab open. Tick STOP_STUDIO in step 13 and run it when you are done.")
+if GEN_URL:
+    print("  • In ComfyUI: Workflows → 'Cloud Video Studio · MiniMax-H3 Turbo', write a prompt, Run. Then in the studio:")
+    print("    Source → '✦ Import a generated video'.")
+display(HTML(f'<a href="{URL}" target="_blank" style="font-size:18px;font-weight:600">➜ Open Cloud Video Studio</a>'
+             + (f' &nbsp; <a href="{GEN_URL}" target="_blank" style="font-size:16px">✦ Open Generate (ComfyUI)</a>' if GEN_URL else "")))
 ''')
 
 # ======================================================================= 11. diagnostics
-md(r"""## 11 · Diagnostics
+md(r"""## 12 · Diagnostics
 Run any time: GPU state, process health, local and public reachability, disk space, and the last lines of every log.
 """)
 code(r'''
-#@title 11 · Diagnostics
+#@title 12 · Diagnostics
 import subprocess, os, json, shutil, sys
 try:
     print(subprocess.run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
@@ -522,12 +686,12 @@ try:
         alive = os.path.exists(f"/proc/{pid}")
         print(f"{k:7s} pid {pid}: {'running' if alive else 'NOT running'}")
 except Exception:
-    print("App not started yet (step 10).")
+    print("App not started yet (step 11).")
 try:
     print("local health :", _get(f"http://127.0.0.1:{PORT}/healthz"))
     print("public health:", (_get(URL + "/healthz", timeout=10), URL) if URL else "no tunnel running")
 except NameError:
-    print("App not started in this session (run step 10).")
+    print("App not started in this session (run step 11).")
 du = shutil.disk_usage(ROOT)
 print(f"disk: {du.free / 1024**3:.1f} GB free of {du.total / 1024**3:.1f} GB")
 for d in ("uploads", "outputs", "jobs", "media"):
@@ -542,7 +706,7 @@ try:
     print("engine caps:", json.dumps({k: v for k, v in caps.items() if k not in ("gpu",)}, default=str)[:900])
 except Exception as e:
     print("engine import failed:", e)
-for name in ("server.log", "cloudflared.log"):
+for name in ("server.log", "cloudflared.log", "comfy.log", "comfy_proxy.log", "cloudflared_gen.log"):
     p = f"{ROOT}/{name}"
     if os.path.isfile(p):
         print(f"\n----- {name} (last 25 lines) -----")
@@ -550,12 +714,12 @@ for name in ("server.log", "cloudflared.log"):
 ''')
 
 # ======================================================================= 12. shutdown
-md(r"""## 12 · Stop and clean up
+md(r"""## 13 · Stop and clean up
 Stops the tunnel (the link stops working immediately) and the web app, **only when STOP_STUDIO is ticked**. Optionally deletes uploads/results from the runtime disk.
 Files saved to Google Drive are never deleted. Colab also wipes everything when the runtime is disconnected.
 """)
 code(r'''
-#@title 12 · Stop the studio
+#@title 13 · Stop the studio
 #@markdown Tick **STOP_STUDIO** and run this cell to shut down. (Unticked, it does nothing, so "Run all" can't stop the app by accident.)
 STOP_STUDIO = False  #@param {type:"boolean"}
 DELETE_UPLOADS_AND_RESULTS = False  #@param {type:"boolean"}
@@ -573,6 +737,10 @@ else:
         print("Nothing was running.")
     subprocess.run(["pkill", "-f", "uvicorn studio_server:app"], capture_output=True)
     subprocess.run(["pkill", "-f", "cloudflared tunnel --no-autoupdate"], capture_output=True)
+    subprocess.run(["pkill", "-f", "main.py --listen 127.0.0.1 --port 8188"], capture_output=True)
+    subprocess.run(["pkill", "-f", "studio_comfy_proxy.py"], capture_output=True)
+    try: os.remove(f"{ROOT}/comfy_url.txt")
+    except FileNotFoundError: pass
     if DELETE_UPLOADS_AND_RESULTS:
         for d in ("uploads", "outputs", "jobs", "media", "selftest"):
             shutil.rmtree(f"{ROOT}/{d}", ignore_errors=True)

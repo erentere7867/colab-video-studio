@@ -30,6 +30,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 import studio_engine as E
+import studio_tools as TL
 
 ROOT = os.environ.get("STUDIO_ROOT", "/content/studio")
 STATIC = os.environ.get("STUDIO_STATIC", os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
@@ -40,6 +41,7 @@ MAX_DURATION = float(os.environ.get("STUDIO_MAX_DURATION_MIN", "60")) * 60
 MAX_PIXELS = 7680 * 4320
 DRIVE_IN = os.environ.get("STUDIO_DRIVE_IN", "")
 DRIVE_OUT = os.environ.get("STUDIO_DRIVE_OUT", "")
+COMFY_OUT = os.environ.get("STUDIO_COMFY_OUT", "")   # ComfyUI output folder (generated videos can be imported)
 SESSION_HOURS = 24
 CHUNK_MAX = 64 * 1024 * 1024
 MAX_QUEUE = 6
@@ -174,9 +176,10 @@ def media_public(m: dict) -> dict:
 
 
 def job_public(j: dict, since: int = 0) -> dict:
-    out = {k: j.get(k) for k in ("id", "media_id", "media_name", "status", "error", "created", "started",
+    out = {k: j.get(k) for k in ("id", "type", "media_id", "media_name", "status", "error", "created", "started",
                                   "finished", "output_name", "settings", "plan", "result", "saved_to_drive",
-                                  "has_preview")}
+                                  "has_preview", "files")}
+    out["type"] = out["type"] or "enhance"
     ctx = CTX.get(j["id"])
     if ctx:
         with ctx.lock:
@@ -336,7 +339,30 @@ def status():
         "limits": {"max_upload_gb": round(MAX_UPLOAD / 1024 ** 3, 1), "max_duration_min": MAX_DURATION / 60,
                    "chunk_mb": 32},
         "uptime": int(time.time() - STARTED),
+        "tools": tools_status(),
+        "asr_models": TL.ASR_MODELS,
+        "sam_models": {k: v[1] for k, v in TL.SAM2_MODELS.items()},
+        "caption_styles": {k: v["label"] for k, v in TL.CAPTION_STYLES.items()},
+        "comfy": comfy_status(),
     }
+
+
+def tools_status():
+    import importlib.util
+    ae = E.AUTO_EDITOR
+    return {"auto_editor": bool(shutil.which(ae) or os.path.isfile(ae)),
+            "whisper": importlib.util.find_spec("faster_whisper") is not None,
+            "sam2": importlib.util.find_spec("transformers") is not None}
+
+
+def comfy_status():
+    url = None
+    try:
+        with open(os.path.join(ROOT, "comfy_url.txt")) as f:
+            url = f.read().strip() or None
+    except OSError:
+        pass
+    return {"enabled": bool(COMFY_OUT and os.path.isdir(COMFY_OUT)), "url": url}
 
 
 # ----------------------------------------------------------------------------- media preparation
@@ -574,6 +600,207 @@ async def drive_import(request: Request):
     return media_public(m)
 
 
+@app.get("/api/media/{mid}/frame")
+def media_frame(mid: str, t: float = 0.0):
+    """A still frame (JPEG) for picking the subject to track."""
+    m = MEDIA.get(safe_id(mid))
+    if not m or not m.get("meta"):
+        raise HTTPException(404)
+    t = max(0.0, min(float(t), m["meta"]["duration"] - 0.05))
+    r = subprocess.run([E.FFMPEG, "-v", "error", "-ss", f"{t:.3f}", "-i", m["path"], "-frames:v", "1",
+                        "-vf", "scale='min(960,iw)':-2", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "-"],
+                       capture_output=True, timeout=60)
+    if r.returncode or not r.stdout:
+        raise HTTPException(500, "Could not read that frame")
+    return Response(r.stdout, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=600"})
+
+
+def _stem(m):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.splitext(m["name"])[0])[:50] or "video"
+
+
+def _queue_job(m, jtype, settings, output_name, plan=None):
+    if len(JOB_QUEUE) >= MAX_QUEUE:
+        raise HTTPException(429, "Too many queued jobs")
+    jid = new_id()
+    meta = m["meta"]
+    j = {"id": jid, "type": jtype, "media_id": m["id"], "media_name": m["name"], "status": "queued",
+         "created": time.time(), "settings": settings, "output_name": output_name, "result": None, "error": None,
+         "has_preview": False,
+         "plan": plan or {"width": E._even(meta["width"]), "height": E._even(meta["height"]),
+                          "target_fps": meta["fps"], "speed": 1, "high_bit": False}}
+    with LOCK:
+        JOBS[jid] = j
+        CTX[jid] = E.JobContext()
+        JOB_QUEUE.append(jid)
+    JOB_EVENT.set()
+    save_state()
+    return job_public(j)
+
+
+def _ready_media(body):
+    m = MEDIA.get(str(body.get("media_id", "")))
+    if not m or m.get("state") != "ready" or not m.get("meta"):
+        raise HTTPException(400, "Select a ready video first")
+    return m
+
+
+@app.post("/api/tools/transcribe")
+async def tool_transcribe(request: Request):
+    body = await _json(request)
+    m = _ready_media(body)
+    if not m["meta"].get("has_audio"):
+        return err(400, "This video has no audio track to transcribe")
+    model = str(body.get("model") or "large-v3-turbo")
+    if model not in TL.ASR_MODELS:
+        return err(400, "Unknown speech model")
+    lang = str(body.get("language") or "").strip().lower()[:8] or None
+    if lang and not re.fullmatch(r"[a-z]{2,3}", lang):
+        return err(400, "Language must be a code like en, tr, de (or empty for automatic)")
+    return _queue_job(m, "transcribe", {"model": model, "language": lang}, _stem(m) + "_transcript.json")
+
+
+@app.get("/api/jobs/{jid}/transcript")
+def job_transcript(jid: str):
+    j = JOBS.get(safe_id(jid))
+    if not j or j.get("type") != "transcribe" or j["status"] != "done":
+        raise HTTPException(404)
+    words = j["result"]["transcript"]["words"]
+    groups = TL.group_words(words, max_words=8, max_chars=60)
+    return {"language": j["result"]["transcript"]["language"], "words": len(words),
+            "groups": [{"start": g["start"], "end": g["end"], "text": g["text"]} for g in groups]}
+
+
+@app.post("/api/tools/captions")
+async def tool_captions(request: Request):
+    body = await _json(request)
+    m = _ready_media(body)
+    tj = JOBS.get(str(body.get("transcript_job", "")))
+    if not tj or tj.get("type") != "transcribe" or tj["status"] != "done":
+        return err(400, "Transcribe the video first")
+    if tj["media_id"] != m["id"]:
+        return err(400, "That transcript belongs to a different video")
+    style = str(body.get("style") or "pop")
+    position = str(body.get("position") or "bottom")
+    if style not in TL.CAPTION_STYLES or position not in ("bottom", "middle", "top"):
+        return err(400, "Invalid caption style")
+    try:
+        size = min(2.0, max(0.5, float(body.get("size") or 1.0)))
+    except (TypeError, ValueError):
+        return err(400, "Invalid size")
+    hl = body.get("highlight")
+    if hl and not re.fullmatch(r"#[0-9A-Fa-f]{6}", str(hl)):
+        return err(400, "Invalid colour")
+    texts = body.get("texts")
+    if texts is not None and (not isinstance(texts, list) or len(texts) > 20000):
+        return err(400, "Invalid caption texts")
+    return _queue_job(m, "captions", {"transcript_job": tj["id"], "texts": texts, "style": style,
+                                      "position": position, "size": size, "highlight": hl},
+                      _stem(m) + "_captions.mp4")
+
+
+@app.post("/api/tools/track")
+async def tool_track(request: Request):
+    body = await _json(request)
+    m = _ready_media(body)
+    try:
+        t = max(0.0, min(float(body.get("time") or 0), m["meta"]["duration"]))
+        pts = [(float(x), float(y), 1 if int(l) else 0) for x, y, l in (body.get("points") or [])][:8]
+    except (TypeError, ValueError):
+        return err(400, "Invalid points")
+    if not pts or not any(l for _, _, l in pts) or not all(0 <= x <= 1 and 0 <= y <= 1 for x, y, _ in pts):
+        return err(400, "Tap the subject on the frame first")
+    effect = str(body.get("effect") or "follow")
+    if effect not in ("follow", "lock", "blur", "label"):
+        return err(400, "Invalid effect")
+    model = str(body.get("model") or "base")
+    if model not in TL.SAM2_MODELS:
+        return err(400, "Invalid tracking model")
+    o = {"time": t, "points": pts, "model": model, "effect": effect,
+         "stride": int(min(4, max(1, int(body.get("stride") or 1)))),
+         "aspect": str(body.get("aspect") or "9:16"), "zoom": float(min(3, max(1, float(body.get("zoom") or 1)))),
+         "smooth": float(min(3, max(0, float(body.get("smooth") if body.get("smooth") is not None else 0.5)))),
+         "max_crop": float(min(70, max(5, float(body.get("max_crop") or 25)))),
+         "blur_target": "background" if body.get("blur_target") == "background" else "subject",
+         "blur_style": "pixelate" if body.get("blur_style") == "pixelate" else "blur",
+         "strength": float(min(3, max(0.3, float(body.get("strength") or 1)))),
+         "text": re.sub(r"[\x00-\x1f]", "", str(body.get("text") or ""))[:60],
+         "color": body.get("color") if re.fullmatch(r"#[0-9A-Fa-f]{6}", str(body.get("color") or "")) else "#FF8A3D",
+         "size": float(min(3, max(0.5, float(body.get("size") or 1)))), "pill": bool(body.get("pill", True))}
+    if o["aspect"] not in ("9:16", "4:5", "1:1", "16:9", "original"):
+        return err(400, "Invalid aspect")
+    return _queue_job(m, "track", o, f"{_stem(m)}_{effect}.mp4")
+
+
+@app.post("/api/jobs/{jid}/to_media")
+def job_to_media(jid: str):
+    """Use a finished result as a new source (e.g. caption or track a processed video)."""
+    j = JOBS.get(safe_id(jid))
+    if not j or j["status"] != "done" or j.get("type") == "transcribe":
+        raise HTTPException(404)
+    src = _out_path(j)
+    mid = new_id()
+    dst = os.path.join(DIRS["uploads"], mid + ".mp4")
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+    m = add_media(dst, j["output_name"], "result")
+    save_state()
+    return media_public(m)
+
+
+@app.api_route("/api/jobs/{jid}/file/{kind}", methods=["GET", "HEAD"])
+def job_file(jid: str, kind: str, request: Request):
+    j = JOBS.get(safe_id(jid))
+    if not j or j["status"] != "done" or kind not in (j.get("files") or {}):
+        raise HTTPException(404)
+    name = j["files"][kind]
+    return file_response(os.path.join(DIRS["outputs"], jid, name), request, media_type="text/plain",
+                         download_name=name)
+
+
+def _comfy_files():
+    base = os.path.realpath(COMFY_OUT)
+    out = []
+    for root, dirs, files in os.walk(base):
+        depth = os.path.relpath(root, base).count(os.sep)
+        if depth >= 2:
+            dirs[:] = []
+        for fn in files:
+            p = os.path.join(root, fn)
+            if os.path.splitext(fn)[1].lower() in (".mp4", ".webm", ".mov", ".mkv") and not os.path.islink(p):
+                st = os.stat(p)
+                out.append({"name": os.path.relpath(p, base), "size": st.st_size, "mtime": st.st_mtime})
+    return sorted(out, key=lambda f: -f["mtime"])[:300]
+
+
+@app.get("/api/comfy")
+def comfy_list():
+    st = comfy_status()
+    if not st["enabled"]:
+        return dict(st, files=[])
+    return dict(st, files=_comfy_files())
+
+
+@app.post("/api/comfy/import")
+async def comfy_import(request: Request):
+    if not (COMFY_OUT and os.path.isdir(COMFY_OUT)):
+        return err(400, "Video generation is not enabled")
+    body = await _json(request)
+    name = str(body.get("name", ""))
+    base = os.path.realpath(COMFY_OUT)
+    p = os.path.realpath(os.path.join(base, name))
+    if not p.startswith(base + os.sep) or name not in {f["name"] for f in _comfy_files()}:
+        return err(400, "Invalid file")
+    mid = new_id()
+    dst = os.path.join(DIRS["uploads"], mid + os.path.splitext(p)[1].lower())
+    shutil.copyfile(p, dst)
+    m = add_media(dst, os.path.basename(p), "generated")
+    save_state()
+    return media_public(m)
+
+
 # ----------------------------------------------------------------------------- plan + jobs
 async def _json(request):
     try:
@@ -684,7 +911,8 @@ def job_download(jid: str, request: Request):
     j = JOBS.get(safe_id(jid))
     if not j or j["status"] != "done":
         raise HTTPException(404)
-    return file_response(_out_path(j), request, download_name=j["output_name"])
+    mt = "application/json" if j.get("type") == "transcribe" else "video/mp4"
+    return file_response(_out_path(j), request, media_type=mt, download_name=j["output_name"])
 
 
 @app.api_route("/api/jobs/{jid}/preview", methods=["GET", "HEAD"])
@@ -748,6 +976,10 @@ def worker():
         try:
             if not m:
                 raise E.StudioError("Source video was deleted")
+            jt = j.get("type") or "enhance"
+            if jt != "enhance":
+                run_tool_job(j, m, work, out, ctx)
+                continue
             s = E.Settings.from_dict(j["settings"])
             res = E.run_job(m["path"], m["meta"], s, work, out, ctx)
             j.update(status="done", result=res, plan=res["plan"])
@@ -795,6 +1027,84 @@ def worker():
                 except Exception:
                     pass
             save_state()
+
+
+def _simple_result(out_path, t0):
+    mm = E.probe(out_path)
+    checks = [{"name": "output", "ok": True,
+               "detail": f"{mm['width']}x{mm['height']}, {mm['fps']:.3f} fps, {mm['duration']:.2f} s"},
+              {"name": "audio", "ok": True, "detail": "kept" if mm["has_audio"] else "none in source"}]
+    val = {"ok": True, "checks": checks, "frames": mm["frames"], "fps": mm["fps"], "video_duration": mm["duration"],
+           "codec": mm["codec"], "size_bytes": mm["size_bytes"]}
+    return {"validation": val, "seconds": round(time.time() - t0, 1), "stats": {"ai": 0}}, mm
+
+
+def run_tool_job(j, m, work, out, ctx):
+    t0 = time.time()
+    o = j["settings"]
+    jid = j["id"]
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    meta = m["meta"]
+    if j["type"] == "transcribe":
+        tr = TL.transcribe(m["path"], o["model"], o.get("language"), ctx)
+        j.update(status="done", result={"transcript": tr, "seconds": round(time.time() - t0, 1)})
+        with open(out, "w") as f:
+            json.dump(tr, f)
+        ctx.update(stage="Done", progress=1.0)
+        return
+    if j["type"] == "captions":
+        tj = JOBS.get(o["transcript_job"])
+        if not tj or tj["status"] != "done":
+            raise E.StudioError("The transcript is no longer available")
+        words = tj["result"]["transcript"]["words"]
+        if o.get("texts"):
+            groups = TL.apply_edits(TL.group_words(words, max_words=8, max_chars=60), o["texts"])
+            words = [w for g in groups for w in g["words"]]
+        if not words:
+            raise E.StudioError("No words to caption")
+        W, H = E._even(meta["width"]), E._even(meta["height"])
+        ass = TL.build_ass(words, W, H, style=o["style"], position=o["position"], size=o["size"],
+                           highlight=o.get("highlight"))
+        TL.burn_captions(m["path"], meta, ass, out, work, ctx)
+        d = os.path.dirname(out)
+        stem = os.path.splitext(j["output_name"])[0]
+        with open(os.path.join(d, stem + ".srt"), "w", encoding="utf-8") as f:
+            f.write(TL.build_srt(words))
+        with open(os.path.join(d, stem + ".ass"), "w", encoding="utf-8") as f:
+            f.write(ass)
+        j["files"] = {"srt": stem + ".srt", "ass": stem + ".ass"}
+        ctx.log(f"Captions: {len(words)} words, style '{o['style']}'")
+    elif j["type"] == "track":
+        import hashlib
+        import pickle
+        key = hashlib.sha1(json.dumps([o["time"], o["points"], o["model"], o["stride"]]).encode()).hexdigest()[:16]
+        cache = os.path.join(DIRS["media"], m["id"], f"track_{key}.pkl")
+        tr = None
+        if os.path.isfile(cache):
+            try:
+                with open(cache, "rb") as f:
+                    tr = pickle.load(f)
+                ctx.log("Re-using the tracking from an earlier job (same subject and settings)")
+            except Exception:
+                tr = None
+        if tr is None:
+            ctx.update(stage="Tracking subject", progress=0.02)
+            tr = TL.track_video(m["path"], meta, o["time"], o["points"], o["model"], o["stride"], ctx, work)
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            with open(cache, "wb") as f:
+                pickle.dump(tr, f)
+        ctx.update(stage=f"Rendering ({o['effect']})", progress=0.45)
+        TL.render_track(m["path"], meta, tr, o, out, work, ctx)
+    res, mm = _simple_result(out, t0)
+    j.update(status="done", result=res,
+             plan={"width": mm["width"], "height": mm["height"], "target_fps": mm["fps"], "speed": 1,
+                   "high_bit": False})
+    j["has_preview"] = True
+    if min(mm["width"], mm["height"]) > 1080 or mm["codec"] != "h264":
+        ctx.update(stage="Creating browser preview")
+        j["has_preview"] = E.make_preview(out, os.path.join(DIRS["outputs"], jid, "preview.mp4"))
+    ctx.log(f"Done in {time.time() - t0:.1f}s -> {j['output_name']}")
+    ctx.update(stage="Done", progress=1.0)
 
 
 def cleanup_stale_uploads():

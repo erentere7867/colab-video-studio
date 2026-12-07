@@ -129,6 +129,90 @@ for _ in range(40):
 check("cancel running job", jj["status"] == "cancelled", jj["status"])
 check("no leftover temp dir after cancel", not os.path.exists(f"/tmp/srv/jobs/{j2['id']}"))
 check("unknown ids 404", s.get(BASE + "/api/jobs/zzzz").status_code == 404)
+# ---- v3 tools: smart speed, captions, tracking, use-as-source, frame grab, generated-video import
+SMART = os.environ.get("STUDIO_TEST_SMART_SRC", "/tmp/studio_tests_final/smart30.mp4")
+SUBJ = os.environ.get("STUDIO_TEST_SUBJECT_SRC", "/tmp/tt/subject.mp4")
+
+
+def upload(path, name):
+    data = open(path, "rb").read()
+    u = s.post(BASE + "/api/upload/init", json={"name": name, "size": len(data)}, headers=H).json()
+    s.put(BASE + f"/api/upload/{u['id']}?offset=0", data=data, headers=H)
+    mm = s.post(BASE + f"/api/upload/{u['id']}/finish", headers=H).json()
+    for _ in range(60):
+        mm = s.get(BASE + f"/api/media/{mm['id']}").json()
+        if mm["state"] == "ready":
+            return mm
+        time.sleep(0.5)
+    return mm
+
+
+def wait(jid, t=600):
+    t0 = time.time()
+    while time.time() - t0 < t:
+        jj = s.get(BASE + f"/api/jobs/{jid}").json()
+        if jj["status"] not in ("queued", "running"):
+            return jj
+        time.sleep(0.5)
+    return jj
+
+
+if os.path.isfile(SMART):
+    sm = upload(SMART, "smart clip.mp4")
+    p = s.post(BASE + "/api/plan", json={"media_id": sm["id"], "settings": {"speed_mode": "smart", "fps": 30}}, headers=H).json()
+    check("smart speed plan", p.get("smart") and p.get("temporal") == "smart", str(p.get("warnings"))[:120])
+    j = s.post(BASE + "/api/jobs", json={"media_id": sm["id"], "settings": {"speed_mode": "smart", "fps": 30,
+               "smart_idle_speed": 8}}, headers=H).json()
+    jj = wait(j["id"])
+    check("smart speed job", jj["status"] == "done" and jj["result"]["validation"]["ok"],
+          jj.get("error") or f"{jj['plan']['out_duration']:.2f}s output, {jj['plan'].get('active_pct')}% active")
+if os.path.isfile(SUBJ):
+    sj = upload(SUBJ, "subject.mp4")
+    r = s.get(BASE + f"/api/media/{sj['id']}/frame?t=1.0")
+    check("frame grab for tapping", r.status_code == 200 and r.content[:2] == b"\xff\xd8", f"{len(r.content)} bytes jpeg")
+    r = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "points": []}, headers=H)
+    check("track without a tap rejected", r.status_code == 400, r.json().get("error") or r.json().get("detail"))
+    j = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "time": 0, "points": [[0.5, 0.5, 1]],
+               "effect": "follow", "aspect": "9:16"}, headers=H).json()
+    jj = wait(j["id"])
+    check("track job (follow 9:16)", jj["status"] == "done" and jj["plan"]["height"] > jj["plan"]["width"],
+          jj.get("error") or f"{jj['plan']['width']}x{jj['plan']['height']}")
+    j2 = s.post(BASE + "/api/tools/track", json={"media_id": sj["id"], "time": 0, "points": [[0.5, 0.5, 1]],
+                "effect": "label", "text": "Ali"}, headers=H).json()
+    jj2 = wait(j2["id"])
+    logs = s.get(BASE + f"/api/jobs/{j2['id']}?since=0").json()["logs"]
+    check("second effect re-uses the tracking", jj2["status"] == "done" and any("Re-using" in l for l in logs))
+    tm = s.post(BASE + f"/api/jobs/{j['id']}/to_media", headers=H).json()
+    check("use result as source", tm.get("source") == "result", tm.get("name"))
+    tj = s.post(BASE + "/api/tools/transcribe", json={"media_id": sj["id"], "model": "large-v3-turbo"}, headers=H).json()
+    tjj = wait(tj["id"])
+    tr = s.get(BASE + f"/api/jobs/{tj['id']}/transcript").json()
+    check("transcribe job + editable transcript", tjj["status"] == "done" and len(tr["groups"]) >= 1,
+          " | ".join(g["text"] for g in tr["groups"]))
+    texts = [g["text"] for g in tr["groups"]]
+    texts[0] = texts[0].replace("test", "TEST")
+    cj = s.post(BASE + "/api/tools/captions", json={"media_id": sj["id"], "transcript_job": tj["id"], "texts": texts,
+                "style": "hormozi", "position": "middle", "size": 1.2, "highlight": "#00FF88"}, headers=H).json()
+    cjj = wait(cj["id"])
+    srt = s.get(BASE + f"/api/jobs/{cj['id']}/file/srt")
+    check("captions job + SRT download", cjj["status"] == "done" and srt.status_code == 200 and "TEST" in srt.text,
+          cjj.get("error") or srt.text.splitlines()[2] if srt.status_code == 200 else str(srt.status_code))
+    r = s.post(BASE + "/api/tools/captions", json={"media_id": sm["id"] if os.path.isfile(SMART) else sj["id"],
+               "transcript_job": tj["id"]}, headers=H)
+    check("transcript of another video rejected", r.status_code == 400 or not os.path.isfile(SMART))
+COMFY_OUT = os.environ.get("STUDIO_COMFY_OUT")
+if COMFY_OUT:
+    d = s.get(BASE + "/api/comfy").json()
+    check("generated videos listed", d["enabled"] and any(f["name"].endswith(".mp4") for f in d["files"]),
+          ", ".join(f["name"] for f in d["files"]))
+    r = s.post(BASE + "/api/comfy/import", json={"name": "../../etc/passwd"}, headers=H)
+    check("generated import path traversal blocked", r.status_code == 400)
+    if d["files"]:
+        mm = s.post(BASE + "/api/comfy/import", json={"name": d["files"][0]["name"]}, headers=H).json()
+        check("import a generated video", mm.get("source") == "generated", mm.get("name"))
+    st = s.get(BASE + "/api/status").json()
+    check("generate link exposed in status", st["comfy"]["url"] == "https://example-gen.trycloudflare.com")
+
 s.post(BASE + "/api/logout", headers=H)
 check("logout invalidates session", s.get(BASE + "/api/status").status_code == 401)
 print(f"\n{sum(r[1] for r in results)}/{len(results)} passed")

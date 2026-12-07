@@ -66,6 +66,37 @@ def make_texture(path, w=640, h=360, seed=1):
     cv2.imwrite(path, (img * 255).astype(np.uint8))
 
 
+def make_smart_video(path, w=320, h=180, fps=30, dur=12, a0=4, a1=8):
+    """Idle (static, quiet) - active (moving box, flash + beep every second) - idle."""
+    act = f"between(t,{a0},{a1 - 0.001})"
+    vf = (f"drawbox=x='if({act},mod((t-{a0})*150,{w - 40}),10)':y={h // 2 - 20}:w=40:h=40:color=red:t=fill,"
+          f"drawbox=x=0:y=0:w={w}:h={h}:color=white:t=fill:enable='{act}*lt(mod(n,{fps}),1)'")
+    aud = f"aevalsrc='if({act}*lt(mod(t,1),0.03),0.8*sin(2*PI*1000*t),0.001*sin(2*PI*50*t))':s=48000:d={dur}"
+    ff("-f", "lavfi", "-i", f"color=c=0x404040:s={w}x{h}:r={fps}:d={dur}", "-f", "lavfi", "-i", aud,
+       "-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac", "-b:a", "128k", path)
+
+
+def smart_check(src_path, idle_speed, a0=4, a1=8, dur=12):
+    def f(out, res):
+        if src_path not in _BASE:
+            _BASE[src_path] = float(np.median(av_offsets(src_path)[2]))
+        T = res["plan"]["target_fps"]
+        ft, bt, offs = av_offsets(out)
+        err = [o - _BASE[src_path] for o in offs]
+        worst = max((abs(e) for e in err), default=99)
+        d = np.diff(ft)
+        m = E.probe(out)
+        # expected: active part at 1x, idle parts at idle_speed (ramps change this slightly)
+        exp = (a1 - a0) + (dur - (a1 - a0)) / idle_speed
+        return [{"name": "A/V sync in active part", "ok": bool(offs) and worst <= 1 / T + 0.012,
+                 "detail": f"{len(ft)} flashes, worst error {worst * 1000:.1f} ms"},
+                {"name": "active part plays at 1x", "ok": len(d) >= 2 and abs(float(np.median(d)) - 1.0) < 0.05,
+                 "detail": f"flash spacing {float(np.median(d)) if len(d) else 0:.3f}s"},
+                {"name": "idle parts sped up", "ok": abs(m["duration"] - exp) < 0.6,
+                 "detail": f"output {m['duration']:.2f}s vs ~{exp:.2f}s expected"}]
+    return f
+
+
 def make_shaky_video(path, w=320, h=180, fps=30, dur=4):
     """Static textured scene filmed with simulated handheld shake (+-~3% of width, 2-8 Hz)."""
     still = os.path.join(WORK, "texture.png")
@@ -286,6 +317,7 @@ def main():
     src["noaudio"] = os.path.join(WORK, "noaudio30.mp4")
     src["shaky"] = os.path.join(WORK, "shaky30.mp4")
     src["shakyrot"] = os.path.join(WORK, "shakyrot30.mp4")
+    src["smart"] = os.path.join(WORK, "smart30.mp4")
     src["cut"] = os.path.join(WORK, "cut30.mp4")
     src["hdr"] = os.path.join(WORK, "hdr10.mp4")
     src["rot"] = os.path.join(WORK, "rotated.mp4")
@@ -295,7 +327,7 @@ def main():
     makers = [("sync", lambda p: make_sync_video(p)), ("noaudio", lambda p: make_sync_video(p, audio=False, dur=3)),
               ("sync60", lambda p: make_sync_video(p, fps=60, rate="60", dur=3)),
               ("tiny", lambda p: make_sync_video(p, w=160, h=90, dur=2)), ("shaky", make_shaky_video),
-              ("shakyrot", make_shaky_rot_video),
+              ("shakyrot", make_shaky_rot_video), ("smart", make_smart_video),
               ("cut", make_cut_video), ("hdr", make_hdr_video), ("rot", make_rotated_video), ("vfr", make_vfr_video)]
     skipped = set()
     for key, fn in makers:
@@ -353,13 +385,22 @@ def main():
                                                      "sharpen": 0.6}, None, None),
         ("custom_fps_47.952_speed_1.25", src["sync"], {"speed": 1.25, "fps": 47.952}, [sync_check(SRC)], None),
         ("rife_4.26", src["sync"], {"fps": 60, "rife_model": "4.26"}, None, {"frames": 240}),
+        ("smart_audio_8x_30fps", src["smart"], {"speed_mode": "smart", "smart_detect": "audio", "fps": 30,
+                                                "smart_idle_speed": 8, "smart_mute_above": 0},
+         [lambda out, res: smart_check(src["smart"], 8)(out, res)], None),
+        ("smart_action_6x_60fps", src["smart"], {"speed_mode": "smart", "smart_detect": "action", "fps": 60,
+                                                 "smart_idle_speed": 6, "stabilization": "light"},
+         [lambda out, res: smart_check(src["smart"], 6)(out, res)[1:]], None),
+        ("smart_audio_action_tape", src["smart"], {"speed_mode": "smart", "smart_detect": "audio_action", "fps": 30,
+                                                   "smart_idle_speed": 4, "audio": "tape", "smart_mute_above": 0},
+         [lambda out, res: smart_check(src["smart"], 4)(out, res)], None),
     ]
     if a.quick:
         cases = [c for c in cases if c[0] in ("30to60", "2x_60fps", "stab_medium", "noaudio_2x_60")]
     if a.colab:   # self-test run inside the notebook: core timing/sync/stabilisation/upscale cases
         keep = {"30to60", "30to120", "60to120", "2x_60fps", "2x_120fps", "4x_120fps", "0.5x_60fps_slowmo",
                 "8x_30fps_motionblur", "noaudio_2x_60", "stab_off", "stab_medium", "stab_rotation_medium",
-                "stab_8x_60fps_blur", "scene_cut_30to120",
+                "stab_8x_60fps_blur", "scene_cut_30to120", "smart_audio_8x_30fps",
                 "hdr10_keep_60", "upscale_720_general_2x_60", "custom_fps_47.952_speed_1.25"}
         cases = [c for c in cases if c[0] in keep]
     if a.bench:

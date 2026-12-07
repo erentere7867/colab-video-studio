@@ -317,6 +317,15 @@ def probe(path: str) -> dict:
 @dataclass
 class Settings:
     speed: float = 1.0
+    speed_mode: str = "constant"    # constant | smart (auto-editor / activity based speed ramp)
+    smart_detect: str = "audio"     # audio | motion | action | audio_action
+    smart_sensitivity: str = "normal"   # low | normal | high
+    smart_active_speed: float = 1.0
+    smart_idle_speed: float = 8.0
+    smart_margin: float = 0.3       # seconds kept "active" around detected activity
+    smart_min_idle: float = 1.0     # idle gaps shorter than this are not sped up
+    smart_ramp: float = 0.4         # speed transition length (output seconds)
+    smart_mute_above: float = 3.0   # mute audio where tempo is above this (0 = never)
     fps: str = "60"                 # number or "source"
     resolution: str = "original"    # original | 720 | 1080 | 1440 | 2160
     stabilization: str = "off"      # off | light | medium | strong | auto
@@ -376,6 +385,9 @@ class Settings:
                               ("denoise", ("off", "light", "medium", "strong")),
                               ("stab_border", ("zoom", "adaptive", "keep")),
                               ("stab_engine", ("gpu", "vidstab")),
+                              ("speed_mode", ("constant", "smart")),
+                              ("smart_detect", ("audio", "motion", "action", "audio_action")),
+                              ("smart_sensitivity", ("low", "normal", "high")),
                               ("codec", ("h264", "hevc")), ("quality", tuple(QUALITY)),
                               ("encoder", ("auto", "gpu", "cpu")), ("audio", ("keep", "tape", "mute")),
                               ("hdr", ("keep", "sdr")), ("rife_scale", ("auto", "1.0", "0.5", "0.25")),
@@ -387,6 +399,12 @@ class Settings:
         for b in ("interpolation", "scene_detect", "motion_blur", "upscale_ai", "stab_tripod", "save_to_drive"):
             setattr(s, b, bool(getattr(s, b)) and str(getattr(s, b)).lower() not in ("false", "0", ""))
         s.shutter = num(s.shutter, 0.05, 1.0, "Shutter")
+        s.smart_active_speed = num(s.smart_active_speed, 0.25, 4, "Active-part speed")
+        s.smart_idle_speed = num(s.smart_idle_speed, 1, 32, "Idle-part speed")
+        s.smart_margin = num(s.smart_margin, 0, 3, "Margin")
+        s.smart_min_idle = num(s.smart_min_idle, 0, 30, "Minimum idle length")
+        s.smart_ramp = num(s.smart_ramp, 0, 3, "Ramp length")
+        s.smart_mute_above = num(s.smart_mute_above, 0, 64, "Mute above")
         s.ai_detail = num(s.ai_detail, 0, 1, "AI detail")
         s.ai_denoise = num(s.ai_denoise, 0, 1, "AI denoise")
         s.sharpen = num(s.sharpen, 0, 1.5, "Sharpen")
@@ -426,13 +444,19 @@ def make_plan(meta: dict, s: Settings, caps: Optional[dict] = None) -> dict:
     n_est = max(2, int(round((t1 - t0) * float(F))))
     if t1 >= dur and t0 == 0 and meta.get("frames"):
         n_est = max(2, int(meta["frames"]))
+    smart = s.speed_mode == "smart"
     S = Fraction(s.speed).limit_denominator(1000)
+    if smart:   # rough estimate until the activity analysis has run: assume 1/3 active
+        eff = 1.0 / (1 / 3 / s.smart_active_speed + 2 / 3 / s.smart_idle_speed)
+        S = Fraction(eff).limit_denominator(1000)
     T = F if s.fps == "source" else Fraction(float(s.fps)).limit_denominator(1001)
     step = S * F / T                         # source frames advanced per output frame
     m_est = max(1, round(n_est * T / (F * S)))
     blend = s.motion_blur and step >= 2
     frac_positions = step.denominator != 1   # some outputs fall between source frames
-    if blend:
+    if smart:
+        temporal = "smart"
+    elif blend:
         temporal = "blend"
     elif frac_positions:
         temporal = "rife" if s.interpolation else "nearest"
@@ -450,10 +474,10 @@ def make_plan(meta: dict, s: Settings, caps: Optional[dict] = None) -> dict:
     ai_up = up and s.upscale_ai
     if ai_up and not model_status().get("sr-" + s.upscale_model):
         raise StudioError(f"Upscaling model '{s.upscale_model}' is not installed. Run the model cell.")
-    if temporal == "rife" and not model_status().get("rife-" + s.rife_model):
+    if (temporal == "rife" or (smart and s.interpolation)) and not model_status().get("rife-" + s.rife_model):
         raise StudioError(f"RIFE model {s.rife_model} is not installed. Run the model cell.")
     # Upscale before interpolation when it means fewer Real-ESRGAN passes
-    upscale_first = ai_up and temporal in ("rife", "nearest") and m_est > n_est
+    upscale_first = ai_up and temporal in ("rife", "nearest", "smart") and m_est > n_est
     work_w, work_h = (W, H) if (down or upscale_first) else (_even(meta["width"]), _even(meta["height"]))
     # pipeline bit depth
     src_hdr = meta.get("hdr")
@@ -475,6 +499,10 @@ def make_plan(meta: dict, s: Settings, caps: Optional[dict] = None) -> dict:
         use_gpu_enc = True
     elif s.encoder == "gpu":
         warnings.append("NVENC is not available on this GPU (e.g. A100 has no video encoder): using CPU encoder.")
+    if smart and s.smart_detect in ("audio", "audio_action") and not meta.get("has_audio"):
+        raise StudioError("Smart speed by sound needs a video with audio: choose motion or action detection")
+    if smart:
+        warnings.append("Smart speed: the final length is known after the activity analysis (estimate shown).")
     if temporal == "nearest":
         warnings.append("AI interpolation is off: in-between frames are repeated/dropped (not smooth).")
     if temporal == "decimate" and not s.motion_blur:
@@ -500,6 +528,7 @@ def make_plan(meta: dict, s: Settings, caps: Optional[dict] = None) -> dict:
         "codec": codec, "gpu_encoder": use_gpu_enc,
         "encoder": (f"{codec}_nvenc" if use_gpu_enc else ("libx264" if codec == "h264" else "libx265")),
         "audio": bool(meta.get("has_audio")) and s.audio != "mute",
+        "smart": smart, "estimate": smart,
         "stabilization": s.stabilization, "stab_engine": s.stab_engine, "warnings": warnings,
     }
 
@@ -917,6 +946,242 @@ class GpuStabiliser:
         k = min(k, len(self.theta) - 1)
         grid = F.affine_grid(self.theta[k:k + 1], list(t.shape), align_corners=False)
         return F.grid_sample(t, grid, mode="bicubic", padding_mode=self.pad, align_corners=False).clamp_(0, 1)
+
+
+# --------------------------------------------------------------------------------------
+# Smart speed: activity detection (auto-editor + camera-compensated motion) and time map
+# --------------------------------------------------------------------------------------
+AUTO_EDITOR = os.environ.get("STUDIO_AUTO_EDITOR") or shutil.which("auto-editor") or "auto-editor"
+SMART_THRESH = {"audio": {"low": 0.08, "normal": 0.04, "high": 0.02},
+                "motion": {"low": 0.04, "normal": 0.02, "high": 0.01},
+                "action": {"low": 0.5, "normal": 0.3, "high": 0.15}}
+
+
+def auto_editor_levels(src, method: str, tb: int = 30) -> np.ndarray:
+    """Per-chunk levels (tb chunks per second) from auto-editor's analysers (audio loudness or motion)."""
+    try:
+        r = _run([AUTO_EDITOR, "levels", src, "--edit", method, "-tb", str(tb), "--no-cache"], timeout=7200)
+    except FileNotFoundError:
+        raise StudioError("auto-editor is not installed (re-run the dependency cell)")
+    if r.returncode != 0:
+        raise StudioError("auto-editor analysis failed: " + (r.stderr or r.stdout)[-400:])
+    vals = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        try:
+            vals.append(float(line))
+        except ValueError:
+            continue
+    if not vals:
+        raise StudioError("auto-editor returned no analysis data")
+    return np.array(vals, np.float64)
+
+
+def action_levels(src, meta, plan, ctx: JobContext, log_path, hw, aw=320) -> np.ndarray:
+    """Fraction of pixels that change after compensating the camera movement (so handheld
+    shake/panning does not count as 'action')."""
+    import cv2
+    aw = min(aw, _even(meta["width"]))
+    ah = _even(meta["height"] * aw / meta["width"])
+    dur = plan["trim_end"] - plan["trim_start"]
+    vf = _base_filters(plan) + [f"scale={aw}:{ah}:flags=area", "format=gray"]
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", *hw, *_seek_args(plan, meta),
+           "-t", f"{dur:.6f}", "-i", src, "-map", "0:v:0", "-an", "-sn", "-dn",
+           "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    out = [0.0]
+    prev = None
+    n = 0
+    total = max(1, plan["src_frames"])
+    last_ui = time.time()
+    m = max(2, aw // 40)
+    with open(log_path, "a") as lf:
+        p = ctx.register(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=lf))
+        while True:
+            if ctx.cancel_event.is_set():
+                p.kill()
+                break
+            buf = p.stdout.read(aw * ah)
+            if len(buf) < aw * ah:
+                break
+            g = cv2.GaussianBlur(np.frombuffer(buf, np.uint8).reshape(ah, aw), (5, 5), 0)
+            n += 1
+            if prev is not None:
+                warped = prev
+                pts = cv2.goodFeaturesToTrack(prev, maxCorners=200, qualityLevel=0.01, minDistance=10)
+                # Camera compensation only when the scene has enough texture spread over the frame;
+                # otherwise the "camera motion" would really be the subject's motion and cancel it out.
+                if pts is not None and len(pts) >= 40:
+                    pp = pts.reshape(-1, 2)
+                    spread = (np.ptp(pp[:, 0]) > aw * 0.5) and (np.ptp(pp[:, 1]) > ah * 0.5)
+                    if spread:
+                        nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, g, pts, None, winSize=(21, 21), maxLevel=3)
+                        ok = st.reshape(-1) == 1
+                        if ok.sum() >= 30:
+                            M, inl = cv2.estimateAffinePartial2D(pp[ok], nxt.reshape(-1, 2)[ok],
+                                                                 method=cv2.RANSAC, ransacReprojThreshold=2.0)
+                            if M is not None and inl is not None and inl.mean() > 0.5:
+                                warped = cv2.warpAffine(prev, M, (aw, ah), borderMode=cv2.BORDER_REPLICATE)
+                d = cv2.absdiff(warped, g)[m:-m, m:-m]
+                out.append(float((d > 18).mean()))
+            prev = g
+            if time.time() - last_ui > 0.5:
+                last_ui = time.time()
+                ctx.update(progress=0.02 + 0.08 * min(1.0, n / total))
+        p.stdout.close()
+        p.wait()
+    ctx.check()
+    return np.array(out, np.float64)
+
+
+def _runs(mask: np.ndarray):
+    """[(start, end_exclusive, value)] runs of a boolean array"""
+    if len(mask) == 0:
+        return []
+    idx = np.flatnonzero(np.diff(mask.astype(np.int8))) + 1
+    starts = np.concatenate([[0], idx])
+    ends = np.concatenate([idx, [len(mask)]])
+    return [(int(a), int(b), bool(mask[a])) for a, b in zip(starts, ends)]
+
+
+def activity_mask(levels_by_frame: np.ndarray, kind: str, sens: str, fps: float, margin_s: float,
+                  min_idle_s: float, min_active_s: float = 0.25) -> np.ndarray:
+    lv = levels_by_frame
+    if kind == "action":
+        ref = float(np.percentile(lv, 95)) if len(lv) else 0.0
+        act = (lv > SMART_THRESH["action"][sens] * max(ref, 1e-6)) & (lv > 0.003)
+    else:
+        act = lv > SMART_THRESH[kind][sens]
+    # keep a margin around activity (short sounds such as single words survive), then drop blips that
+    # are still tiny (noise), then ignore idle gaps too short to be worth speeding up
+    mg = int(round(margin_s * fps))
+    if mg > 0 and act.any():
+        k = np.ones(2 * mg + 1)
+        act = np.convolve(act.astype(float), k, mode="same") > 0
+    for a, b, v in _runs(act):
+        if v and (b - a) < min_active_s * fps:
+            act[a:b] = False
+    for a, b, v in _runs(act):
+        if not v and (b - a) < min_idle_s * fps and a > 0 and b < len(act):
+            act[a:b] = True
+    return act
+
+
+def build_timemap(active: np.ndarray, F: float, T: float, sp_active: float, sp_idle: float, ramp_s: float) -> dict:
+    """Map output frames to (fractional) source frame positions for a variable speed.
+
+    Active parts run at exactly `sp_active` (so speech stays perfectly in sync with its audio).
+    Speed transitions happen *inside* the idle parts: the speed eases (smoothstep) from the active speed
+    up to the idle speed over `ramp_s` output seconds and back down before the next active part. The
+    idle part's output length is solved so it still covers exactly its source span.
+    """
+    runs = _runs(active)
+    pieces = []   # (src_a, src_b, out_len, rin, rout, kind)
+    a_, i_ = float(sp_active), float(sp_idle)
+    for idx, (a, b, v) in enumerate(runs):
+        D = (b - a) / F
+        if v or abs(i_ - a_) < 1e-9:
+            pieces.append((a / F, b / F, D / (a_ if v else i_), 0.0, 0.0, "const"))
+            continue
+        rin = ramp_s if idx > 0 else 0.0
+        rout = ramp_s if idx < len(runs) - 1 else 0.0
+        L = (D + (i_ - a_) * (rin + rout) / 2) / i_
+        if rin + rout > L > 0:          # short idle part: ramps take all of it
+            L = 2 * D / (i_ + a_) if (rin and rout) else D / ((i_ + a_) / 2)
+            k = L / (rin + rout)
+            rin, rout = rin * k, rout * k
+        pieces.append((a / F, b / F, L, rin, rout, "idle"))
+    dt = 1.0 / (16 * T)
+    grid_parts, src_parts = [np.zeros(1)], [np.zeros(1)]
+    t0 = 0.0
+    for sa, sb, L, rin, rout, kind in pieces:
+        n = max(2, int(math.ceil(L / dt)) + 1)
+        u = np.linspace(0.0, L, n)
+        if kind == "const" or (rin == 0 and rout == 0):
+            src = sa + (sb - sa) * u / L
+        else:
+            def ease(x):
+                x = np.clip(x, 0.0, 1.0)
+                return x * x * (3 - 2 * x)
+            rate = np.full(n, i_)
+            if rin > 0:
+                rate -= (i_ - a_) * (1 - ease(u / rin))
+            if rout > 0:
+                rate -= (i_ - a_) * (1 - ease((L - u) / rout))
+            rate = np.maximum(rate, a_ * 0.5)
+            cum = np.concatenate([[0.0], np.cumsum((rate[:-1] + rate[1:]) / 2 * np.diff(u))])
+            src = sa + (sb - sa) * cum / cum[-1]     # exact source span (removes integration error)
+        grid_parts.append(t0 + u[1:])
+        src_parts.append(src[1:])
+        t0 += L
+    grid = np.concatenate(grid_parts)
+    src_s = np.concatenate(src_parts)
+    total = float(t0)
+    M = max(1, int(round(total * T)))
+    pos = np.interp(np.arange(M) / T, grid, src_s) * F
+    step = np.gradient(pos) if M > 1 else np.ones(1)
+    return {"pos": pos, "step": step, "grid": grid, "src_s": src_s, "total": total, "frames": M,
+            "pieces": pieces}
+
+
+def timemap_out_time(tm: dict, src_sec):
+    """source seconds -> output seconds"""
+    return np.interp(src_sec, tm["src_s"], tm["grid"])
+
+
+def smart_segments(active: np.ndarray, F: float):
+    return [(a / F, b / F, v) for a, b, v in _runs(active)]
+
+
+def process_audio_smart(src, meta, plan, s: Settings, n_frames, tm, segments, out_path, log_path, ctx):
+    dur_in = n_frames / plan["src_fps"]
+    out_total = n_frames and float(timemap_out_time(tm, min(dur_in, tm["src_s"][-1])))
+    segs = []
+    for a, b, v in segments:
+        b = min(b, dur_in)
+        if b - a <= 1e-4:
+            continue
+        oa, ob = float(timemap_out_time(tm, a)), float(timemap_out_time(tm, b))
+        if ob - oa <= 1e-4:
+            continue
+        segs.append((a, b, oa, ob))
+    # keep the filter graph bounded: merge the shortest segments into neighbours
+    while len(segs) > 300:
+        i = min(range(len(segs) - 1), key=lambda j: (segs[j][1] - segs[j][0]) + (segs[j + 1][1] - segs[j + 1][0]))
+        a, _, oa, _ = segs[i]
+        _, b, _, ob = segs[i + 1]
+        segs[i:i + 2] = [(a, b, oa, ob)]
+    head = ["aresample=async=1:first_pts=0", f"apad=whole_dur={dur_in:.6f}", f"asplit={len(segs)}"]
+    graph = ["[0:a]" + ",".join(head) + "".join(f"[s{i}]" for i in range(len(segs)))]
+    sr = meta["audio_rate"]
+    muted = 0
+    for i, (a, b, oa, ob) in enumerate(segs):
+        tempo = (b - a) / (ob - oa)
+        f = [f"atrim=start={a:.6f}:end={b:.6f}", "asetpts=PTS-STARTPTS"]
+        if s.audio == "tape":
+            f += [f"asetrate={sr * tempo:.3f}", f"aresample={sr}"]
+        else:
+            f += tempo_filters(tempo)
+        f.append(f"atrim=end={ob - oa:.6f}")
+        if s.smart_mute_above and tempo > s.smart_mute_above + 1e-6:
+            f.append("volume=0")
+            muted += 1
+        f.append(f"apad=whole_dur={ob - oa:.6f}")
+        graph.append(f"[s{i}]" + ",".join(f) + f"[o{i}]")
+    graph.append("".join(f"[o{i}]" for i in range(len(segs))) + f"concat=n={len(segs)}:v=0:a=1[aout]")
+    fc = ";".join(graph)
+    if len(fc) > 120000:
+        raise StudioError("Too many speed segments for the audio graph; raise 'minimum idle length'")
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+           *_seek_args(plan, meta, for_audio=True), "-t", f"{dur_in:.6f}", "-i", src,
+           "-filter_complex", fc, "-map", "[aout]", "-t", f"{out_total:.6f}",
+           "-c:a", "aac", "-b:a", "192k", out_path]
+    ctx.log(f"Audio: {len(segs)} speed segments, tempo-matched to the video time map"
+            + (f", {muted} fast segments muted" if muted else ""))
+    with open(log_path, "a") as lf:
+        p = ctx.register(subprocess.Popen(cmd, stderr=lf))
+        p.wait()
+    if p.returncode != 0:
+        raise StudioError("Audio processing failed:\n" + _tail(log_path, 600))
 
 
 # --------------------------------------------------------------------------------------
@@ -1565,8 +1830,43 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                 stab_filters = stab_transform_filter(s, preset, meta, trf)
         ctx.check()
 
+        # ---------------- smart speed analysis
+        tm = smart_segs = None
+        if plan["smart"]:
+            ctx.update(stage="Analysing activity", progress=0.02)
+            Fs = plan["src_fps"]
+            nfr = plan["src_frames"]
+            t_frames = plan["trim_start"] + np.arange(nfr) / Fs
+            masks = []
+            kinds = {"audio": ["audio"], "motion": ["motion"], "action": ["action"],
+                     "audio_action": ["audio", "action"]}[s.smart_detect]
+            for kind in kinds:
+                if kind == "action":
+                    lv = action_levels(src, meta, plan, ctx, log_path, hw)
+                    lv = np.pad(lv, (0, max(0, nfr - len(lv))), mode="edge")[:nfr]
+                    how = "camera-compensated motion (OpenCV)"
+                else:
+                    ae = auto_editor_levels(src, kind, tb=30)
+                    idx = np.clip((t_frames * 30).astype(int), 0, len(ae) - 1)
+                    lv = ae[idx]
+                    how = f"auto-editor {kind} levels"
+                mk = activity_mask(lv, kind, s.smart_sensitivity, Fs, s.smart_margin, s.smart_min_idle)
+                ctx.log(f"Activity ({how}): {100 * mk.mean():.0f}% of the video is active")
+                masks.append(mk)
+            active = np.logical_or.reduce(masks)
+            tm = build_timemap(active, Fs, plan["target_fps"], s.smart_active_speed, s.smart_idle_speed,
+                               s.smart_ramp)
+            smart_segs = smart_segments(active, Fs)
+            nseg = sum(1 for x in smart_segs if not x[2])
+            ctx.log(f"Smart speed: {nseg} idle part(s) at {s.smart_idle_speed:g}x, active parts at "
+                    f"{s.smart_active_speed:g}x, {s.smart_ramp:g}s ramps -> {tm['total']:.2f}s output "
+                    f"({tm['frames']} frames)")
+            plan.update(out_frames=tm["frames"], out_duration=tm["total"], estimate=False,
+                        active_pct=round(100 * float(active.mean()), 1))
+            ctx.check()
+
         # ---------------- decoder
-        p0 = 0.22 if stab_filters else (0.12 if fast_stab else 0.03)
+        p0 = 0.22 if stab_filters else (0.12 if (fast_stab or tm is not None) else 0.03)
         work_w, work_h = plan["work_width"], plan["work_height"]
         in_w, in_h = _even(meta["width"]), _even(meta["height"])
         dec_w, dec_h = (work_w, work_h) if plan["downscale"] else (in_w, in_h)
@@ -1595,7 +1895,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
         # ---------------- models
         temporal = plan["temporal"]
         rife = None
-        if temporal == "rife":
+        if temporal == "rife" or (temporal == "smart" and s.interpolation):
             ctx.update(stage="Loading RIFE")
             rife = get_rife(s.rife_model, device, dtype)
             rw, rh = (plan["width"], plan["height"]) if plan["upscale_first"] else (dec_w, dec_h)
@@ -1726,18 +2026,34 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                     finish_frame(results[id(j)])
             pending.clear()
 
+        if tm is not None:
+            m_est = tm["frames"]
+            shutter_f = Fraction(s.shutter).limit_denominator(100)
         while True:
             ctx.check()
-            p = out_i * step
+            if tm is not None:            # smart speed: per-frame position from the time map
+                if out_i >= tm["frames"]:
+                    break
+                pf = float(tm["pos"][out_i])
+                if abs(pf - round(pf)) < 1e-3:
+                    pf = float(round(pf))
+                p = Fraction(int(round(pf * 4096)), 4096)
+                lstep = float(tm["step"][out_i])
+                mode = "blend" if (s.motion_blur and lstep >= 2) else ("rife" if s.interpolation else "nearest")
+                hwin = Fraction(lstep).limit_denominator(4096) * shutter_f / 2
+            else:
+                p = out_i * step
+                mode = temporal
+                hwin = half_win
             k = p.numerator // p.denominator
             frac = p - k
-            if s.motion_blur and temporal == "blend":
-                hi_needed = int(math.floor(p + half_win))
+            if mode == "blend":
+                hi_needed = int(math.floor(p + hwin))
             else:
                 hi_needed = k + (1 if frac else 0)
             ensure(hi_needed + 1)       # look-ahead also detects EOF
             n = state["n"]
-            if n is not None:
+            if n is not None and tm is None:
                 m_final = max(1, round(Fraction(n) * T_ / (F_ * S_)))
                 if out_i >= m_final:
                     break
@@ -1746,9 +2062,11 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
             if last < 0:
                 raise StudioError("The decoder produced no frames:\n" + _tail(log_path, 600))
 
-            if temporal == "blend":
-                lo = max(0, int(math.ceil(p - half_win)))
-                hi = min(last, int(math.floor(p + half_win)))
+            if mode == "blend":
+                if pending:
+                    flush()
+                lo = max(0, int(math.ceil(p - hwin)))
+                hi = min(last, int(math.floor(p + hwin)))
                 lo = min(lo, hi)
                 if hi > lo:
                     acc = cache[lo].clone()
@@ -1766,7 +2084,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                 if frac == 0:
                     pending.append(("frame", k))
                     stats["real"] += 1
-                elif temporal == "rife":
+                elif mode == "rife":
                     if cut_after.get(k):
                         pending.append(("frame", k if frac < Fraction(1, 2) else k + 1))
                         stats["cuts"] += 1
@@ -1777,7 +2095,7 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
                     pending.append(("frame", k if frac < Fraction(1, 2) else k + 1))
                     stats["nearest"] += 1
                 n_interp = sum(1 for j in pending if j[0] == "interp")
-                if temporal != "rife" or n_interp >= batch_size or len(pending) >= 64 or len(cache) > 32:
+                if mode != "rife" or n_interp >= batch_size or len(pending) >= 64 or len(cache) > 32:
                     flush()
                     evict(k)
             out_i += 1
@@ -1823,7 +2141,10 @@ def run_job(src: str, meta: dict, s: Settings, work_dir: str, out_path: str, ctx
         if plan["audio"]:
             ctx.update(stage="Processing audio", progress=0.96)
             audio_tmp = os.path.join(work_dir, "audio.m4a")
-            process_audio(src, meta, plan, s, n, audio_tmp, log_path, ctx)
+            if tm is not None:
+                process_audio_smart(src, meta, plan, s, n, tm, smart_segs, audio_tmp, log_path, ctx)
+            else:
+                process_audio(src, meta, plan, s, n, audio_tmp, log_path, ctx)
         ctx.update(stage="Muxing", progress=0.97)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         mux(video_tmp, audio_tmp, out_path, log_path)

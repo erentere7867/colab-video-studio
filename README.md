@@ -2,19 +2,28 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/erentere7867/colab-video-studio/blob/main/Cloud_Video_Studio.ipynb)
 
-A browser-controlled video enhancement studio that runs on a Colab GPU (L4 / A100):
-**AI frame interpolation (RIFE)**, **correct speed-up/slow-down with smooth motion**, **fast GPU stabilisation**,
-**AI upscaling/denoise (Real-ESRGAN)**, published through a password-protected **Cloudflare Quick Tunnel**.
+A browser-controlled AI video studio that runs on a Colab GPU (L4 / A100), published through a password-protected
+**Cloudflare Quick Tunnel**:
+
+* **Enhance:** AI frame interpolation (RIFE), correct speed-up/slow-down with smooth motion, **smart speed** (auto-editor: speed through
+  the boring parts, keep the action at 1×), fast GPU stabilisation, AI upscaling/denoise (Real-ESRGAN)
+* **Captions:** CapCut-style word-by-word captions (Whisper large-v3-turbo), editable text, 5 styles, SRT/ASS export
+* **Track:** tap a subject → SAM 2.1 follows it: auto-reframe to 9:16, lock it in place, blur it (or the background), attach a label
+* **Generate (optional, A100):** ComfyUI + MiniMax-H3 with the Turbo LoRA (4–8 steps) on its own login-protected link; generated clips
+  import straight into the studio
 
 ### Repository layout
 | Path | What it is |
 |---|---|
 | `Cloud_Video_Studio.ipynb` | **The notebook: all you need.** Self-contained; it writes the files below onto the Colab runtime. |
 | `studio_engine.py` | Processing engine (probe, vidstab, RIFE, Real-ESRGAN, timing, audio, encode, validation) |
-| `studio_server.py` | FastAPI web server (auth, chunked uploads, jobs, Drive access) |
+| `studio_tools.py` | Captions (faster-whisper → animated ASS → burn-in) and tracking (SAM 2.1 streaming + GPU effects) |
+| `studio_comfy_proxy.py` | Login gate in front of ComfyUI (HTTP + websocket proxy) |
+| `studio_server.py` | FastAPI web server (auth, chunked uploads, jobs, tools, Drive and ComfyUI-output access) |
 | `static/` | Web interface (HTML/CSS/JS, no external dependencies) |
 | `tests/run_tests.py` | End-to-end pipeline tests on synthetic videos (`--colab` for the in-notebook self-test, `--bench` for GPU speed) |
-| `tests/test_server.py` | HTTP/security tests against a running server |
+| `tests/test_tools.py` | Captions + tracking tests (`--real` uses the real SAM 2.1 / Whisper models: run by the notebook self-test) |
+| `tests/test_server.py` | HTTP/security/tool-flow tests against a running server |
 | `build_notebook.py` | Regenerates the notebook from the source files (`python build_notebook.py`) |
 | `TEST_RESULTS.md` · `requirements.txt` | Test report · dependency list |
 
@@ -28,10 +37,15 @@ Edit the `.py`/`static` files, then run `python build_notebook.py` to rebuild th
 2. **Runtime → Change runtime type → GPU → L4** (or A100).
 3. Optionally edit **step 1** (settings form). Defaults are fine; the password is generated randomly.
 4. **Runtime → Run all.** Allow Google Drive access if asked (you can turn Drive off in step 1).
-5. Step 10 prints a link like `https://xxxx-xxxx.trycloudflare.com` plus the **username and password**. Open it on your phone or PC.
+5. Step 11 prints a link like `https://xxxx-xxxx.trycloudflare.com` plus the **username and password**. Open it on your phone or PC.
 6. Upload a video → pick speed / fps / resolution / stabilisation → **Start processing** → **Download**.
-7. When finished, tick **STOP_STUDIO** in **step 12** and run it (stops the tunnel; the link dies immediately).
-   "Run all" never stops the app: step 12 does nothing unless the box is ticked.
+7. When finished, tick **STOP_STUDIO** in **step 13** and run it (stops the tunnel; the link dies immediately).
+   "Run all" never stops the app: step 13 does nothing unless the box is ticked.
+
+**Video generation:** pick an **A100** runtime, tick `ENABLE_VIDEO_GENERATION` in step 1, then Run all. Step 7 installs ComfyUI and
+downloads MiniMax-H3 + the Turbo LoRA (~55 GB, several minutes); step 11 prints a second **Generate** link (same login). In ComfyUI
+open *Workflows → Cloud Video Studio · MiniMax-H3 Turbo*, write a prompt (describe shots **and** sound) and press Run. Back in the
+studio, *Source → ✦ Import a generated video*.
 
 The first run takes about 2–4 minutes (model downloads plus a 1–3 minute self-test). Keep the Colab tab open while you use the studio, because Colab
 disconnects idle runtimes.
@@ -43,6 +57,7 @@ disconnects idle runtimes.
 | Control | What it does |
 |---|---|
 | **Playback speed** | 0.25× … 8× or custom (0.1–16). Audio is tempo-matched (pitch kept) or tape-style, or removed. |
+| **Smart speed** | Detects activity by **sound/speech** (auto-editor), **action** (subject motion with the camera shake removed), both, or auto-editor motion. Active parts play at 1× (or your choice), boring parts at 2–16×, with smooth speed ramps placed inside the sped-up parts so speech always stays in sync. Audio in fast parts is muted by default. |
 | **Output frame rate** | Source, 24 … 240 or custom (e.g. 59.94). |
 | **Resolution** | Original, 720p, 1080p, 1440p, 4K (short side, so portrait videos work). Upscaling uses Real-ESRGAN (AI) or Lanczos. |
 | **Stabilisation** | Off / Light / Medium / Strong / **Auto** (measures the shake first and picks a level or skips it). Engine (Advanced): **Fast (GPU warp)**, the default, or Classic vidstab (CPU, slow). |
@@ -51,6 +66,19 @@ disconnects idle runtimes.
 | **Denoise / Sharpen** | Conventional `hqdn3d` / `unsharp` (labelled *conventional*). |
 | **Test 5 s** | Processes only 5 seconds, so you can check settings quickly. |
 | **Advanced** | RIFE flow scale, scene-cut sensitivity, fast-forward motion blur and shutter, stabiliser border mode / max crop / tripod mode, codec (H.264/HEVC), quality, encoder (NVENC/CPU), audio mode, HDR→SDR, trim, file name, auto-save to Drive. |
+
+### Captions tab
+1. **Transcribe** (Whisper large-v3-turbo by default; set the language or leave it automatic).
+2. Fix any words in the list (timings are kept; if you change the number of words, the timing is shared out).
+3. Pick a style (Pop, Bold highlight, One word, Karaoke fill, Minimal), position, size and highlight colour → **Add captions**.
+   You get the captioned MP4 plus `.srt` and `.ass` files. To caption a processed video, use **↺ Use as source** on the result first.
+
+### Track tab
+Scrub to a frame where the subject is clearly visible and **tap it** (right-click / long-press marks something as *not* the subject).
+Effects: **Follow** (virtual camera operator, e.g. landscape → 9:16 with smooth panning), **Lock** (subject stays fixed, the zoom is
+computed so no borders show), **Blur** (the subject for privacy, or the background for a portrait look; blur or pixelate) and **Label**
+(text that moves with the subject). The tracking is cached, so trying another effect on the same subject skips the tracking pass.
+"Every 2nd frame" roughly halves tracking time.
 
 The **plan panel** shows exactly what will happen before you start: input → output duration, frame counts, how many frames are AI-generated,
 and warnings (for example "A100 has no NVENC", or "gyro metadata found").
@@ -121,6 +149,22 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
   detects gyro streams and tells you. Recommended workflow for such footage: stabilise in Gyroflow → upload → interpolate with
   stabilisation *Off*. OpenCV's videostab module is not in standard OpenCV builds. Neural stabilisers (DIFRINT, DUT etc.) are research code
   without maintained releases.
+* **Smart speed: auto-editor for analysis, our renderer for output.** auto-editor's sound analysis is excellent; its motion metric
+  barely reacts to a moving subject and, on handheld footage, is dominated by camera shake. So an extra *action* detector measures the
+  pixels that change after compensating camera motion. auto-editor's own timeline export rounds clip edges (gaps/overlaps of a few
+  frames), so the studio only uses its levels and builds an exact time map itself. Speed ramps sit entirely inside the sped-up parts:
+  speech plays at exactly 1× (sync error 4–8 ms in tests), the idle part's output length is solved so it still covers its source span.
+* **Captions: faster-whisper + libass.** Whisper large-v3-turbo gives word timestamps in 99 languages; CapCut-style output needs
+  per-word highlight/animation, which ASS subtitles (rendered by FFmpeg's libass) do natively, with no video re-render per word.
+  Fonts are Google Fonts (Poppins, Anton; OFL) and support Turkish.
+* **Tracking: SAM 2.1 via transformers (streaming).** SAM 3 adds text prompts but is gated on Hugging Face and access is often refused,
+  so SAM 2.1 (Apache-2.0, ungated) is used. The transformers streaming session keeps every frame and every frame's memory forever
+  (~12 MB per frame), which would exhaust memory on long videos; the studio passes explicit frame indices and prunes everything older
+  than the model's memory window (24 frames).
+* **Generation: ComfyUI + MiniMax-H3 + Turbo LoRA.** ComfyUI has native H3 nodes (verified: every node of the Turbo example workflow
+  exists in ComfyUI 0.47); the Turbo node repo was reviewed (no network/shell/eval code) and is pinned to commit 4274783. ComfyUI has
+  no authentication, so it sits behind `studio_comfy_proxy.py` (same login, HMAC session cookie, websocket pass-through). It runs in its
+  own virtualenv that reuses Colab's PyTorch.
 * **Deblurring is not offered.** No open model handles real handheld video blur reliably enough without artifacts. That is better than
   shipping a fake "deblur" toggle.
 * **Web UI: FastAPI + custom page instead of Gradio.** Cloudflare Quick Tunnels do **not support Server-Sent Events**, which Gradio 4/5
@@ -134,7 +178,7 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 * Random 16-character password (or your own, ≥10 chars), stored in `/content/studio/credentials.json` with 0600 permissions, never in the code.
 * Login is rate-limited per IP and globally. The session cookie is `HttpOnly` + `SameSite=Strict` + `Secure` behind HTTPS. Every
   state-changing request needs a custom header (CSRF protection), and a strict Content-Security-Policy is set (no external scripts).
-* The server listens on `127.0.0.1` only; the tunnel is the only way in. Stopping step 10/12 ends access.
+* The server listens on `127.0.0.1` only; the tunnel is the only way in. Stopping the studio (step 13) ends access.
 * Uploads get random file names, an extension whitelist, size/duration/resolution limits, a disk-space check and ffprobe validation.
 * Drive: only files **directly inside** `MyDrive/<folder>/input` can be listed/imported (no subfolders, symlinks or `..`), and only
   `…/output` can be written. Drive credentials never pass through the app.
@@ -147,9 +191,9 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 |---|---|
 | "No GPU found" in step 2 | Runtime → Change runtime type → GPU (L4/A100), then Run all again. |
 | Step 4 model download fails | Re-run the cell (GitHub hiccup). It falls back to Hugging Face for RIFE. The features of missing models are disabled. |
-| Step 10: tunnel did not start | Re-run step 10 (it already retries with HTTP/2). Check step 11 → `cloudflared.log`. Cloudflare sometimes rate-limits Quick Tunnels. |
-| Link opens but shows a Cloudflare error (1033/530) | The tunnel restarted or the runtime disconnected. Re-run step 10 and use the **new** link. |
-| "Session expired" / login loop | Re-run of step 10 restarts the server and old sessions end; just sign in again. Make sure cookies are enabled. |
+| Step 11: tunnel did not start | Re-run step 11 (it already retries with HTTP/2). Check step 12 → `cloudflared.log`. Cloudflare sometimes rate-limits Quick Tunnels. |
+| Link opens but shows a Cloudflare error (1033/530) | The tunnel restarted or the runtime disconnected. Re-run step 11 and use the **new** link. |
+| "Session expired" / login loop | Re-running step 11 restarts the server and old sessions end; just sign in again. Make sure cookies are enabled. |
 | Upload very slow | Your upload bandwidth is the limit. Put the file in Drive (`input` folder) and use **Import from Google Drive**. |
 | Output preview doesn't play | HEVC/10-bit/4K results are previewed through a small H.264 proxy. If the proxy failed, just download the file. |
 | "Not enough GPU memory" | Lower resolution, set RIFE flow scale 0.5 (Advanced), or use General v3 instead of x4plus. Batch size and tiles already adapt automatically. |
@@ -157,13 +201,17 @@ Everything streams through pipes (decode → GPU → encode) with bounded queues
 | Wobbly edges / warping in fast motion | Normal RIFE limits at very high multipliers. Use a lower target fps or enable scene-cut "High sensitivity". |
 | Stabilisation crops too much | Advanced → Max crop lower (e.g. 6%), or "Adaptive zoom", or Light. |
 | Stabilisation analysis slow | Make sure Advanced → Stabiliser engine is **Fast (GPU warp)**. Classic vidstab is CPU-only and much slower. |
-| Link shows Cloudflare **error 1033** | The tunnel isn't running (runtime stopped, step 10 re-run, which gives a new link, or step 12 ticked). Run step 10 again and use the new link. |
-| Self-test failure | Read the failing check's detail line. Run step 11 and look at the logs. The `TEST_RESULTS.md` tolerances explain each check. |
-| Anything else | Step 11 (diagnostics) prints process state, health checks, disk usage and log tails. |
+| Link shows Cloudflare **error 1033** | The tunnel isn't running (runtime stopped, step 11 re-run, which gives a new link, or step 13 ticked). Run step 11 again and use the new link. |
+| Self-test failure | Read the failing check's detail line. Run step 12 and look at the logs. The `TEST_RESULTS.md` tolerances explain each check. |
+| Captions: "Could not load the speech model" | Hugging Face download failed; re-run. For Turkish, set the language explicitly (better accuracy). |
+| Tracking loses the subject | Tap again on a frame where it is large and clear, add a negative tap on a similar-looking neighbour, use the Large model, or "Every frame". |
+| Generate link missing | `ENABLE_VIDEO_GENERATION` must be ticked before step 7 and step 11; check step 12 → `comfy.log`. Out-of-memory → use an A100. |
+| ComfyUI asks for a missing model | Re-run step 7 (downloads resume); the workflow expects the files listed in step 7. |
+| Anything else | Step 12 (diagnostics) prints process state, health checks, disk usage and log tails. |
 
 ## 7. Testing
 
-The notebook includes the same test suite I used (`tests/run_tests.py`). Step 9 runs it on **your** GPU, and an optional benchmark measures
+The notebook includes the same test suite I used (`tests/run_tests.py`, `tests/test_tools.py`). Step 10 runs it on **your** GPU, and an optional benchmark measures
 1080p→60/120 fps and 1080p→4K speed. Synthetic videos are generated with FFmpeg:
 
 * **A/V sync:** a white flash frame and a 30 ms beep at every source second. After processing, flash times (video brightness) and beep times
@@ -178,9 +226,16 @@ the build environment had no GPU and no access to trycloudflare.com).
 
 ## 8. Limitations
 
-* Hardware not verified by me: L4/A100 speed, FP16 CUDA behaviour and NVENC were **not** tested (CPU only). Step 9 checks them on your runtime.
+* Hardware not verified by me: L4/A100 speed, FP16 CUDA behaviour and NVENC were **not** tested (CPU only). Step 10 checks them on your runtime.
 * Stabilisation is image-based (fast engine or vidstab), not AI. It does not fix rolling-shutter "jello" or motion blur inside frames.
   Gyroflow is not integrated (see §4).
+* **Not verified here (no GPU, no Hugging Face access in the build sandbox):** MiniMax-H3 generation itself (model download, VRAM/RAM
+  fit, speed), real SAM 2.1 tracking quality/speed, real Whisper transcription. The self-test (step 10) runs SAM 2.1 and Whisper on your
+  runtime; generation is checked by running the workflow.
+* Video generation needs ~55 GB of downloads per new runtime and ~50 GB RAM (A100). On an L4 runtime it will likely run out of RAM.
+* Tracking starts at the frame you tap; before that frame the effect uses the first tracked position. If the subject leaves the frame,
+  follow/lock hold the last position, blur/label switch off until it is found again.
+* Smart-speed "action" detection is a heuristic; check the plan/log ("x% of the video is active") and adjust sensitivity.
 * No deblur model. Real-ESRGAN can over-smooth fine textures; lower **AI detail** / **AI denoise** if faces or foliage look painted.
 * RIFE artifacts are possible with very fast motion, thin repeating structures, or extreme multipliers (>8 AI frames per real frame).
 * Source frames that are duplicates (e.g. 24 fps content in a 30 fps file) are interpolated as-is, so stutter there is preserved.
@@ -198,6 +253,12 @@ the build environment had no GPU and no access to trycloudflare.com).
 * FFmpeg filters (vidstab, atempo, hqdn3d, unsharp, zscale/tonemap): https://ffmpeg.org/ffmpeg-filters.html · vid.stab: https://github.com/georgmartius/vid.stab
 * FFmpeg static builds (fallback): https://github.com/BtbN/FFmpeg-Builds
 * Gyroflow: https://github.com/gyroflow/gyroflow · CLI docs: https://docs.gyroflow.xyz/app/advanced-usage/command-line-cli
+* auto-editor: https://github.com/WyattBlue/auto-editor (Unlicense)
+* faster-whisper: https://github.com/SYSTRAN/faster-whisper · Whisper large-v3-turbo: https://huggingface.co/openai/whisper-large-v3-turbo
+* SAM 2 video in transformers: https://huggingface.co/docs/transformers/en/model_doc/sam2_video · SAM 3: https://ai.meta.com/sam3/
+* ComfyUI: https://github.com/comfyanonymous/ComfyUI · MiniMax-H3 in ComfyUI: https://docs.comfy.org/tutorials/video/minimax/minimax-h3
+* MiniMax-H3 weights (ComfyUI repack): https://huggingface.co/Comfy-Org/MiniMax-H3 · Turbo LoRA: https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora · nodes: https://github.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo
+* Fonts: https://github.com/google/fonts (Poppins, Anton; SIL OFL)
 * Cloudflare Quick Tunnels (limits: SSE unsupported, 200 in-flight requests, `--allowed-mail`): https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
 * Cloudflare request body limit (100 MB Free/Pro): https://developers.cloudflare.com/workers/platform/limits/
 * cloudflared releases: https://github.com/cloudflare/cloudflared/releases

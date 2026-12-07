@@ -34,6 +34,7 @@
       <span class="chip" id="chipDisk" title="Free disk space">–</span>
       <span class="chip" id="chipState"><i class="dot idle"></i><span>Idle</span></span>
     </div>
+    <a class="btn small gen hidden" id="genBtn" target="_blank" rel="noopener" title="Video generation (ComfyUI + MiniMax-H3)">✦ Generate</a>
     <button class="btn ghost small" id="logoutBtn" title="Sign out">Sign out</button>
   </header>
 
@@ -65,16 +66,40 @@
           <svg viewBox="0 0 24 24" class="ico sm"><path d="M7 4h10l5 9-5 8H7l-5-8z"/></svg>Import from Google Drive
         </button>
         <div class="drive-list hidden" id="driveList"></div>
+        <button class="btn ghost wide hidden" id="comfyBtn">✦ Import a generated video</button>
+        <div class="drive-list hidden" id="comfyList"></div>
         <div class="media-list" id="mediaList"></div>
       </section>
 
       <section class="card" data-pane="settings">
+        <div class="tooltabs" id="toolTabs">
+          <button data-tool="enhance" class="on">Enhance</button>
+          <button data-tool="captions">Captions</button>
+          <button data-tool="track">Track</button>
+        </div>
+        <div class="tool-pane" data-tool="enhance">
         <div class="card-h"><h2>Playback speed</h2><span class="value" id="speedVal">1×</span></div>
+        <div class="segmented mb" id="speedModeSet">
+          <button data-v="constant" class="on">Constant</button><button data-v="smart">Smart (auto-editor)</button>
+        </div>
+        <div class="sub0" id="smartBox">
+          <p class="fine top0">Finds the boring and the active parts and speeds them differently, with smooth ramps.</p>
+          <div class="grid2 tight">
+            <label class="field">Detect activity by<select id="optSmartDetect"><option value="audio">Sound / speech</option><option value="action">Action (subject motion)</option><option value="audio_action">Sound or action</option><option value="motion">Motion (auto-editor)</option></select></label>
+            <label class="field">Sensitivity<select id="optSmartSens"><option value="normal">Normal</option><option value="low">Low</option><option value="high">High</option></select></label>
+            <label class="field">Active parts speed<select id="optSmartActive"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="0.5">0.5× (slow-mo)</option></select></label>
+            <label class="field">Boring parts speed<select id="optSmartIdle"><option value="2">2×</option><option value="4">4×</option><option value="6">6×</option><option value="8" selected>8×</option><option value="12">12×</option><option value="16">16×</option></select></label>
+            <label class="field">Speed ramp <output id="rampOut">0.4s</output><input type="range" id="optSmartRamp" min="0" max="1.5" step="0.1" value="0.4"></label>
+            <label class="field">Mute audio above<select id="optSmartMute"><option value="3">3× (recommended)</option><option value="2">2×</option><option value="0">never mute</option></select></label>
+          </div>
+        </div>
+        <div id="constSpeedBox">
         <div class="chipset" id="speedSet" data-key="speed">
           <button data-v="0.25">0.25×</button><button data-v="0.5">0.5×</button><button data-v="1" class="on">1×</button>
           <button data-v="1.5">1.5×</button><button data-v="2">2×</button><button data-v="3">3×</button>
           <button data-v="4">4×</button><button data-v="5">5×</button><button data-v="8">8×</button>
           <input type="number" class="custom" id="speedCustom" min="0.1" max="16" step="0.05" placeholder="Custom" aria-label="Custom speed">
+        </div>
         </div>
 
         <div class="card-h mt"><h2>Output frame rate</h2><span class="value" id="fpsVal">60 fps</span></div>
@@ -146,6 +171,54 @@
           </div>
           <button class="btn ghost small" id="resetBtn" type="button">Reset to defaults</button>
         </details>
+        </div>
+
+        <!-- ================= Captions ================= -->
+        <div class="tool-pane hidden" data-tool="captions">
+          <p class="fine top0">CapCut-style captions that follow the speech word by word. <span class="tag ai">AI</span> Whisper transcription.</p>
+          <div class="grid2 tight">
+            <label class="field">Speech model<select id="capModel"></select></label>
+            <label class="field">Language<select id="capLang"><option value="">Automatic</option><option value="tr">Turkish</option><option value="en">English</option><option value="de">German</option><option value="fr">French</option><option value="es">Spanish</option><option value="ar">Arabic</option><option value="ru">Russian</option></select></label>
+          </div>
+          <button class="btn wide" id="capTranscribe">① Transcribe</button>
+          <div id="capEditor" class="hidden">
+            <div class="card-h mt"><h2>Edit text</h2><span class="hint" id="capInfo"></span></div>
+            <div class="cap-list" id="capList"></div>
+            <div class="card-h mt"><h2>Style</h2></div>
+            <div class="style-grid" id="capStyles"></div>
+            <div class="grid2 tight mt8">
+              <label class="field">Position<select id="capPos"><option value="bottom">Bottom</option><option value="middle">Middle</option><option value="top">Top</option></select></label>
+              <label class="field">Highlight colour<input type="color" id="capColor" value="#FFE14D"></label>
+              <label class="field span2">Size <output id="capSizeOut">1.0×</output><input type="range" id="capSize" min="0.6" max="1.6" step="0.1" value="1"></label>
+            </div>
+            <button class="btn primary wide" id="capBurn">② Add captions to video</button>
+          </div>
+        </div>
+
+        <!-- ================= Track ================= -->
+        <div class="tool-pane hidden" data-tool="track">
+          <p class="fine top0">Tap the subject on a frame. <span class="tag ai">AI</span> SAM 2.1 follows it through the video.</p>
+          <div class="pick" id="trkPick"><img id="trkImg" alt=""><div class="dots" id="trkDots"></div><div class="empty" id="trkEmpty">Select a video first</div></div>
+          <div class="row mt8"><input type="range" id="trkTime" min="0" max="1" step="0.04" value="0" aria-label="Frame time"><span class="mono" id="trkTimeOut">0.0s</span></div>
+          <div class="row fine"><span>Tap = subject · long-press / right-click = not subject</span><button class="link" id="trkClear" type="button">clear</button></div>
+          <div class="card-h mt"><h2>Effect</h2></div>
+          <div class="segmented" id="trkEffect">
+            <button data-v="follow" class="on">Follow</button><button data-v="lock">Lock</button><button data-v="blur">Blur</button><button data-v="label">Label</button>
+          </div>
+          <div class="grid2 tight mt8">
+            <label class="field trk-o" data-e="follow">Frame<select id="trkAspect"><option value="9:16">9:16 (Reels/TikTok)</option><option value="4:5">4:5</option><option value="1:1">1:1</option><option value="16:9">16:9</option></select></label>
+            <label class="field trk-o" data-e="follow,lock">Zoom <output id="trkZoomOut">1.0×</output><input type="range" id="trkZoom" min="1" max="2.5" step="0.1" value="1"></label>
+            <label class="field trk-o" data-e="follow">Camera smoothness <output id="trkSmoothOut">0.5s</output><input type="range" id="trkSmooth" min="0" max="2" step="0.1" value="0.5"></label>
+            <label class="field trk-o" data-e="lock">Max crop <output id="trkCropOut">25%</output><input type="range" id="trkCrop" min="5" max="60" step="5" value="25"></label>
+            <label class="field trk-o" data-e="blur">Blur<select id="trkBlurTarget"><option value="subject">The subject (privacy)</option><option value="background">The background (portrait)</option></select></label>
+            <label class="field trk-o" data-e="blur">Style<select id="trkBlurStyle"><option value="blur">Blur</option><option value="pixelate">Pixelate</option></select></label>
+            <label class="field trk-o" data-e="label">Text<input type="text" id="trkText" maxlength="60" placeholder="e.g. Me!"></label>
+            <label class="field trk-o" data-e="label">Colour<input type="color" id="trkColor" value="#FF8A3D"></label>
+            <label class="field">Tracker<select id="trkModel"></select></label>
+            <label class="field">Precision<select id="trkStride"><option value="1">Every frame</option><option value="2">Every 2nd frame (faster)</option><option value="3">Every 3rd frame (fastest)</option></select></label>
+          </div>
+          <button class="btn primary wide" id="trkStart">Track &amp; render</button>
+        </div>
       </section>
     </aside>
 

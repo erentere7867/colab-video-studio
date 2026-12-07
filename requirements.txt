@@ -4,7 +4,14 @@ fastapi>=0.110
 uvicorn>=0.29
 opencv-python-headless    # shake analysis (preinstalled on Colab as opencv-python)
 requests
+faster-whisper>=1.1       # captions (Whisper large-v3-turbo, word timestamps)
+auto-editor               # smart speed (audio/motion levels)
+transformers>=4.57        # SAM 2.1 video tracking (Sam2VideoModel)
+aiohttp                   # ComfyUI login proxy
+huggingface_hub
+psutil
 # Also required (provided by Colab or downloaded by the notebook):
 #   torch (CUDA build), numpy
 #   ffmpeg/ffprobe with libvidstab + libx264 + libx265 (+ NVENC on L4)   -> system build or BtbN static build
+#   ComfyUI + Larryvrh/ComfyUI-MiniMax-H3-Turbo (pinned) -> installed by step 7 when video generation is enabled
 #   cloudflared (latest release; --allowed-mail needs >= 2026.9.2)
